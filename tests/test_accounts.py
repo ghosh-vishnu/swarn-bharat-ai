@@ -1,0 +1,324 @@
+import re
+from datetime import timedelta
+
+import pytest
+from django.contrib.auth.models import Group
+from django.core import mail
+from django.core.cache import cache
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from accounts.models import AccountToken, User
+from accounts.services import register_student
+
+pytestmark = pytest.mark.django_db
+PASSWORD = 'A-strong-study-password-25!'
+
+
+@pytest.fixture(autouse=True)
+def clear_cache():
+    cache.clear()
+
+
+@pytest.fixture
+def client():
+    return APIClient()
+
+
+@pytest.fixture
+def student():
+    return register_student({'email': 'student@example.com', 'full_name': 'Student', 'password': PASSWORD})
+
+
+def login(client, email='student@example.com', password=PASSWORD):
+    response = client.post('/api/v1/auth/login', {'email': email, 'password': password})
+    assert response.status_code == 200, response.data
+    client.credentials(HTTP_AUTHORIZATION='Bearer ' + response.data['access'])
+    return response.data
+
+
+def delivered_token():
+    return re.search(r'One-time token: (\S+)', mail.outbox[-1].body).group(1)
+
+
+def test_register_and_duplicate_email(client):
+    payload = {'email': 'Student@Example.com', 'full_name': 'Student', 'password': PASSWORD,
+               'is_superuser': True, 'is_staff': True}
+    response = client.post('/api/v1/auth/register', payload)
+    assert response.status_code == 201
+    user = User.objects.get()
+    assert user.check_password(PASSWORD)
+    assert not user.is_superuser and not user.is_staff
+    assert user.groups.filter(name='student').exists()
+    assert user.profile.preferred_language == 'en'
+    assert 'password' not in response.data
+    assert client.post('/api/v1/auth/register', payload).status_code == 400
+    assert response.json()['success'] is True
+
+
+def test_weak_password_and_mobile_validation(client):
+    payload = {'email': 'new@example.com', 'full_name': 'New', 'password': '123'}
+    assert client.post('/api/v1/auth/register', payload).status_code == 400
+    payload['password'] = 'Xy!47'
+    assert client.post('/api/v1/auth/register', payload).status_code == 400
+    payload.update(password=PASSWORD, mobile='123456')
+    assert client.post('/api/v1/auth/register', payload).status_code == 400
+
+
+def test_login_refresh_logout_and_isolation(client, student):
+    assert client.get('/api/v1/me').status_code == 401
+    tokens = login(client, email='STUDENT@EXAMPLE.COM')
+    assert client.get('/api/v1/me').data['email'] == student.email
+    refreshed = client.post('/api/v1/auth/refresh', {'refresh': tokens['refresh']})
+    assert refreshed.status_code == 200
+    assert client.post('/api/v1/auth/refresh', {'refresh': tokens['refresh']}).status_code == 401
+    other = register_student({'email': 'other@example.com', 'full_name': 'Other', 'password': PASSWORD})
+    other_client = APIClient()
+    other_tokens = login(other_client, other.email)
+    assert client.post('/api/v1/auth/logout', {'refresh': other_tokens['refresh']}).status_code == 400
+    assert client.post('/api/v1/auth/logout', {'refresh': refreshed.data['refresh']}).status_code == 200
+    assert client.post('/api/v1/auth/refresh', {'refresh': refreshed.data['refresh']}).status_code == 401
+
+
+def test_onboarding(client, student):
+    login(client)
+    assert client.post('/api/v1/me/onboarding/complete').status_code == 400
+    response = client.patch('/api/v1/me/preferences', {
+        'qualification': 'BCA', 'course': 'AI', 'learning_goal': 'Build AI applications',
+        'preferred_language': 'hinglish', 'onboarding_completed': True,
+    }, format='json')
+    assert response.status_code == 200
+    assert response.data['onboarding_completed'] is False
+    assert client.post('/api/v1/me/onboarding/complete').data['onboarding_completed'] is True
+    assert client.patch('/api/v1/me/preferences', {'preferred_language': 'invalid'}).status_code == 400
+    assert client.patch('/api/v1/me/preferences', {'course': ''}).data['onboarding_completed'] is False
+
+
+def test_email_verification_expiry_and_replay(client, student):
+    login(client)
+    url = '/api/v1/auth/verification/'
+    assert client.post(url + 'request', {'channel': 'email'}).status_code == 202
+    token = delivered_token()
+    assert AccountToken.objects.get().digest != token
+    data = {'channel': 'email', 'token': token}
+    assert client.post(url + 'confirm', data).status_code == 200
+    student.refresh_from_db()
+    assert student.email_verified
+    assert client.post(url + 'confirm', data).status_code == 400
+    client.post(url + 'request', {'channel': 'email'})
+    token = delivered_token()
+    AccountToken.objects.filter(consumed_at=None).update(expires_at=timezone.now() - timedelta(seconds=1))
+    assert client.post(url + 'confirm', {'channel': 'email', 'token': token}).status_code == 400
+
+
+def test_password_reset_revokes_all_tokens(client, student):
+    tokens = login(client)
+    response = client.post('/api/v1/auth/password/forgot', {'email': student.email})
+    assert response.status_code == 202
+    token = delivered_token()
+    assert client.post('/api/v1/auth/password/reset', {'token': token, 'password': '123'}).status_code == 400
+    new_password = 'Changed-strong-study-password-26!'
+    assert client.post('/api/v1/auth/password/reset', {'token': token, 'password': new_password}).status_code == 200
+    assert client.get('/api/v1/me').status_code == 401
+    assert client.post('/api/v1/auth/refresh', {'refresh': tokens['refresh']}).status_code == 401
+    assert client.post('/api/v1/auth/password/reset', {'token': token, 'password': new_password}).status_code == 400
+    login(client, password=new_password)
+
+
+def test_reset_does_not_disclose_account_existence(client, student):
+    a = client.post('/api/v1/auth/password/forgot', {'email': student.email})
+    b = client.post('/api/v1/auth/password/forgot', {'email': 'unknown@example.com'})
+    assert a.data == b.data
+    assert a.status_code == b.status_code == 202
+    assert len(mail.outbox) == 1
+
+
+def test_admin_suspension_rejects_existing_tokens(client, student):
+    tokens = login(client)
+    assert client.get('/api/v1/admin/students').status_code == 403
+    admin = register_student({'email': 'admin@example.com', 'full_name': 'Admin', 'password': PASSWORD})
+    admin.groups.add(Group.objects.create(name='admin'))
+    admin_client = APIClient()
+    login(admin_client, admin.email)
+    assert admin_client.get('/api/v1/admin/students').status_code == 200
+    url = f'/api/v1/admin/students/{student.pk}/status'
+    assert admin_client.patch(url, {'status': 'suspended'}).status_code == 200
+    assert client.get('/api/v1/me').status_code == 401
+    assert client.post('/api/v1/auth/refresh', {'refresh': tokens['refresh']}).status_code == 401
+    assert client.post('/api/v1/auth/login', {'email': student.email, 'password': PASSWORD}).status_code == 401
+    assert admin_client.patch(url, {'status': 'active'}).status_code == 200
+    assert client.get('/api/v1/me').status_code == 401
+    assert client.post('/api/v1/auth/refresh', {'refresh': tokens['refresh']}).status_code == 401
+    login(client)
+
+
+def test_sms_adapter_and_missing_configuration(client, student, settings):
+    login(client)
+    assert client.post('/api/v1/auth/verification/request', {'channel': 'mobile'}).status_code == 400
+    student.mobile = '+919876543210'
+    student.save()
+    settings.SMS_BACKEND = 'tests.test_accounts.capture_sms'
+    assert client.post('/api/v1/auth/verification/request', {'channel': 'mobile'}).status_code == 202
+    token = SMS_MESSAGES[-1][1]
+    assert client.post('/api/v1/auth/verification/confirm', {'channel': 'mobile', 'token': token}).status_code == 200
+    student.refresh_from_db()
+    assert student.mobile_verified
+
+
+SMS_MESSAGES = []
+
+
+def capture_sms(destination, token):
+    SMS_MESSAGES.append((destination, token))
+
+
+def test_auth_throttling(client):
+    for _ in range(20):
+        assert client.post('/api/v1/auth/login', {'email': 'a@example.com', 'password': 'invalid'}).status_code == 401
+    assert client.post('/api/v1/auth/login', {'email': 'a@example.com', 'password': 'invalid'}).status_code == 429
+
+
+def test_error_envelope(client):
+    response = client.get('/api/v1/me')
+    assert response.json()['success'] is False
+    assert response.json()['data'] is None
+    assert 'detail' in response.json()['errors']
+
+
+def test_openapi_matches_transport_and_auth(client):
+    response = client.get('/api/v1/schema', HTTP_ACCEPT='application/vnd.oai.openapi+json')
+    assert response.status_code == 200
+    schema = response.data
+    assert schema['components']['securitySchemes']['jwtAuth']['scheme'] == 'bearer'
+    me = schema['paths']['/api/v1/me']['get']
+    assert me['security'] == [{'jwtAuth': []}]
+    properties = me['responses']['200']['content']['application/json']['schema']['properties']
+    assert set(properties) == {'success', 'data', 'errors'}
+
+
+def test_role_bootstrap_and_admin_password_hashing():
+    from django.core.management import call_command
+    from accounts.admin import AcademyUserCreationForm
+    call_command('bootstrap_roles')
+    call_command('bootstrap_roles')
+    assert Group.objects.filter(name__in=['student', 'content_reviewer', 'admin']).count() == 3
+    form = AcademyUserCreationForm(data={
+        'email': 'staff@example.com', 'full_name': 'Staff',
+        'password1': PASSWORD, 'password2': PASSWORD,
+    })
+    assert form.is_valid(), form.errors
+    assert form.save().check_password(PASSWORD)
+
+
+def test_identity_update_reverification_and_ownership(client, student):
+    login(client)
+    student.mobile = '+919876543210'
+    student.mobile_verified = True
+    student.save()
+    response = client.patch('/api/v1/me', {
+        'full_name': 'Updated Name', 'mobile': '+919876543211',
+        'is_superuser': True, 'email_verified': True, 'status': 'suspended',
+    })
+    assert response.status_code == 200
+    student.refresh_from_db()
+    assert student.full_name == 'Updated Name'
+    assert student.mobile_verified is False
+    assert student.email_verified is False
+    assert student.is_superuser is False and student.status == 'active'
+
+
+def test_empty_mobile_is_nullable_for_multiple_students(client):
+    for email in ['one@example.com', 'two@example.com']:
+        response = client.post('/api/v1/auth/register', {
+            'email': email, 'full_name': 'Student', 'password': PASSWORD, 'mobile': '',
+        })
+        assert response.status_code == 201
+    assert User.objects.filter(mobile__isnull=True).count() == 2
+
+
+def test_manager_created_users_have_profiles():
+    user = User.objects.create_superuser('super@example.com', PASSWORD, full_name='Super Admin')
+    assert user.profile.user_id == user.pk
+
+
+def test_blank_mobile_update_and_duplicate_contact(client, student):
+    other = register_student({'email': 'other@example.com', 'full_name': 'Other', 'password': PASSWORD, 'mobile': '+919876543210'})
+    login(client)
+    assert client.patch('/api/v1/me', {'mobile': other.mobile}).status_code == 400
+    assert client.patch('/api/v1/me', {'mobile': ''}).status_code == 200
+    student.refresh_from_db()
+    assert student.mobile is None
+
+
+def test_reviewer_cannot_manage_student_accounts(client, student):
+    from common.permissions import IsContentReviewer
+    from django.test import RequestFactory
+    student.groups.add(Group.objects.create(name='content_reviewer'))
+    login(client)
+    assert client.get('/api/v1/admin/students').status_code == 403
+    assert client.patch(f'/api/v1/admin/students/{student.pk}/status', {'status': 'suspended'}).status_code == 403
+    request = RequestFactory().get('/')
+    request.user = student
+    assert IsContentReviewer().has_permission(request, None)
+
+
+def test_delivery_failure_is_controlled_and_rolls_back(client, student, monkeypatch):
+    login(client)
+    client.post('/api/v1/auth/verification/request', {'channel': 'email'})
+    old = AccountToken.objects.get()
+
+    def fail(*args, **kwargs):
+        raise OSError('private SMTP failure details')
+
+    monkeypatch.setattr('accounts.services.send_mail', fail)
+    response = client.post('/api/v1/auth/verification/request', {'channel': 'email'})
+    assert response.status_code == 503
+    assert 'private SMTP' not in str(response.data)
+    assert AccountToken.objects.count() == 1
+    old.refresh_from_db()
+    assert old.consumed_at is None
+    a = client.post('/api/v1/auth/password/forgot', {'email': student.email})
+    b = client.post('/api/v1/auth/password/forgot', {'email': 'unknown@example.com'})
+    assert a.status_code == b.status_code == 202 and a.data == b.data
+
+
+def test_changed_contact_invalidates_old_verification(client, student):
+    login(client)
+    client.post('/api/v1/auth/verification/request', {'channel': 'email'})
+    token = delivered_token()
+    student.email = 'changed@example.com'
+    student.save()
+    response = client.post('/api/v1/auth/verification/confirm', {'channel': 'email', 'token': token})
+    assert response.status_code == 400
+
+
+def test_local_delivery_backends(client, student, settings, capsys):
+    settings.DEBUG = True
+    settings.EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
+    settings.SMS_BACKEND = 'accounts.delivery.console_sms'
+    student.mobile = '+919876543210'
+    student.save()
+    login(client)
+    for channel in ('email', 'mobile'):
+        response = client.post('/api/v1/auth/verification/request', {'channel': channel})
+        assert response.status_code == 202
+        token = re.search(r'One-time token: (\S+)', capsys.readouterr().out).group(1)
+        assert client.post('/api/v1/auth/verification/confirm', {'channel': channel, 'token': token}).status_code == 200
+
+
+def test_staff_admin_cannot_elevate_privileges(student):
+    from accounts.admin import AcademyUserAdmin
+    from django.contrib.admin.sites import AdminSite
+    from django.test import RequestFactory
+    admin = register_student({'email': 'staff@example.com', 'full_name': 'Staff', 'password': PASSWORD})
+    admin.is_staff = True
+    admin.save()
+    admin.groups.add(Group.objects.create(name='admin'))
+    request = RequestFactory().get('/admin/')
+    request.user = admin
+    model_admin = AcademyUserAdmin(User, AdminSite())
+    fields = model_admin.get_readonly_fields(request, student)
+    assert {'is_staff', 'is_superuser', 'groups', 'user_permissions'}.issubset(fields)
+    assert not model_admin.has_add_permission(request)
+    assert not model_admin.has_delete_permission(request, student)
+    assert not model_admin.get_queryset(request).filter(pk=admin.pk).exists()

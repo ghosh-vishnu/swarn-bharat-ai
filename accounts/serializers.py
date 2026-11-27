@@ -1,0 +1,134 @@
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
+from rest_framework import serializers
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer, TokenRefreshSerializer
+from rest_framework_simplejwt.exceptions import InvalidToken
+
+from .models import StudentProfile, User
+from .services import register_student
+
+
+class RegistrationSerializer(serializers.ModelSerializer):
+    password = serializers.CharField(write_only=True, trim_whitespace=False, max_length=128)
+
+    class Meta:
+        model = User
+        fields = ['id', 'email', 'full_name', 'mobile', 'password']
+        read_only_fields = ['id']
+
+    def validate_email(self, value):
+        value = value.strip().lower()
+        if User.objects.filter(email__iexact=value).exists():
+            raise serializers.ValidationError('An account with this email already exists.')
+        return value
+
+    def validate(self, attrs):
+        try:
+            validate_password(attrs['password'], User(email=attrs['email'], full_name=attrs['full_name']))
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError({'password': exc.messages})
+        return attrs
+
+    def create(self, validated_data):
+        return register_student(validated_data)
+
+
+class ProfileSerializer(serializers.ModelSerializer):
+    onboarding_completed = serializers.SerializerMethodField()
+
+    class Meta:
+        model = StudentProfile
+        fields = ['qualification', 'course', 'ai_experience', 'learning_goal',
+                  'preferred_language', 'onboarding_completed', 'onboarding_completed_at']
+        read_only_fields = ['onboarding_completed', 'onboarding_completed_at']
+
+    def get_onboarding_completed(self, obj) -> bool:
+        return obj.onboarding_completed_at is not None
+
+
+class UserSerializer(serializers.ModelSerializer):
+    profile = ProfileSerializer(read_only=True)
+    roles = serializers.SlugRelatedField(source='groups', slug_field='name', many=True, read_only=True)
+
+    class Meta:
+        model = User
+        fields = ['id', 'email', 'full_name', 'mobile', 'email_verified',
+                  'mobile_verified', 'status', 'roles', 'profile', 'date_joined']
+        read_only_fields = fields
+
+
+class LoginSerializer(TokenObtainPairSerializer):
+    @classmethod
+    def get_token(cls, user):
+        token = super().get_token(user)
+        token['token_version'] = user.token_version
+        return token
+
+    @transaction.atomic
+    def validate(self, attrs):
+        attrs['email'] = attrs['email'].strip().lower()
+        # Serialize login with suspension/reset so freshly issued tokens reflect current state.
+        User.objects.select_for_update().filter(email=attrs['email']).first()
+        data = super().validate(attrs)
+        if self.user.status != User.Status.ACTIVE:
+            raise InvalidToken('Account is not active.')
+        return data
+
+
+class RefreshSerializer(TokenRefreshSerializer):
+    @transaction.atomic
+    def validate(self, attrs):
+        token = self.token_class(attrs['refresh'])
+        user = User.objects.select_for_update().filter(pk=token['user_id'], is_active=True, status='active').first()
+        if not user:
+            raise InvalidToken('Account is not active.')
+        if token.get('token_version') != user.token_version:
+            raise InvalidToken('Session has been revoked.')
+        # Re-check under the user lock: concurrent refreshes must not both rotate.
+        token.check_blacklist()
+        # Password changes invalidate refresh tokens as well as access tokens.
+        from django.conf import settings
+        from rest_framework_simplejwt.utils import get_md5_hash_password
+        claim = settings.SIMPLE_JWT.get('REVOKE_TOKEN_CLAIM', 'hash_password')
+        if token.get(claim) != get_md5_hash_password(user.password):
+            raise InvalidToken('Password has changed.')
+        return super().validate(attrs)
+
+
+class RefreshInputSerializer(serializers.Serializer):
+    refresh = serializers.CharField(max_length=4096)
+
+
+class EmailInputSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+
+
+class VerificationRequestSerializer(serializers.Serializer):
+    channel = serializers.ChoiceField(choices=['email', 'mobile'])
+
+
+class VerificationConfirmSerializer(VerificationRequestSerializer):
+    token = serializers.CharField(max_length=256)
+
+
+class PasswordResetSerializer(serializers.Serializer):
+    token = serializers.CharField(max_length=256)
+    password = serializers.CharField(write_only=True, trim_whitespace=False, max_length=128)
+
+
+class AccountStatusSerializer(serializers.Serializer):
+    status = serializers.ChoiceField(choices=User.Status.choices)
+
+
+class DetailSerializer(serializers.Serializer):
+    detail = serializers.CharField()
+
+
+class IdentityUpdateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ['full_name', 'mobile']
+
+    def validate_mobile(self, value):
+        return value or None
