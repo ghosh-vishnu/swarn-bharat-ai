@@ -1,6 +1,6 @@
+from drf_spectacular.contrib.rest_framework_simplejwt import SimpleJWTScheme
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.authentication import JWTAuthentication
-from drf_spectacular.contrib.rest_framework_simplejwt import SimpleJWTScheme
 
 
 class ActiveJWTAuthentication(JWTAuthentication):
