@@ -126,6 +126,7 @@ class AccountToken(TimestampedModel):
     destination = models.CharField(max_length=254)
     expires_at = models.DateTimeField(db_index=True)
     consumed_at = models.DateTimeField(null=True, blank=True)
+    failed_attempts = models.PositiveSmallIntegerField(default=0)
 
     class Meta:
         indexes = [models.Index(fields=['user', 'purpose'])]

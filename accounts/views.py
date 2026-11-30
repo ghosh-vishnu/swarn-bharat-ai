@@ -120,14 +120,47 @@ class ResetPasswordView(PublicAuthMixin, APIView):
     def post(self, request):
         serializer = s.PasswordResetSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        services.consume_account_token(serializer.validated_data['token'], 'reset', serializer.validated_data['password'])
+        services.consume_account_token(
+            serializer.validated_data['token'],
+            'reset',
+            serializer.validated_data['password'],
+            email=serializer.validated_data.get('email'),
+        )
         return Response({'detail': 'Password reset completed.'})
 
 
-class StudentListView(generics.ListAPIView):
+class StudentListView(generics.ListCreateAPIView):
     permission_classes = [IsAcademyAdmin]
     serializer_class = s.UserSerializer
     queryset = User.objects.filter(is_superuser=False, groups__name='student').select_related('profile').prefetch_related('groups').order_by('-date_joined')
+
+    @extend_schema(request=s.RegistrationSerializer, responses=s.UserSerializer)
+    def create(self, request, *args, **kwargs):
+        serializer = s.RegistrationSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.save()
+        return Response(s.UserSerializer(user).data, status=status.HTTP_201_CREATED)
+
+
+class StudentDetailView(generics.GenericAPIView):
+    permission_classes = [IsAcademyAdmin]
+    serializer_class = s.IdentityUpdateSerializer
+    queryset = User.objects.filter(is_superuser=False, is_staff=False, groups__name='student').exclude(groups__name__in=['admin', 'content_reviewer'])
+
+    @extend_schema(request=s.IdentityUpdateSerializer, responses=s.UserSerializer)
+    @transaction.atomic
+    def patch(self, request, pk):
+        user = self.get_object()
+        serializer = self.get_serializer(user, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        user = services.update_identity(user, serializer.validated_data)
+        return Response(s.UserSerializer(user).data)
+
+    @extend_schema(responses=s.UserSerializer)
+    @transaction.atomic
+    def delete(self, request, pk):
+        user = services.set_account_status(self.get_object(), User.Status.INACTIVE)
+        return Response(s.UserSerializer(user).data)
 
 
 class StudentStatusView(generics.GenericAPIView):

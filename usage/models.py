@@ -34,7 +34,7 @@ class UsageAttempt(TimestampedModel):
     )
     request_id = models.UUIDField(db_index=True)
     feature = models.CharField(max_length=30)
-    model = models.ForeignKey("ai_providers.ModelConfig", on_delete=models.PROTECT)
+    model = models.ForeignKey("ai_providers.ModelConfig", on_delete=models.PROTECT, null=True)
     provider_code = models.CharField(max_length=20)
     model_name = models.CharField(max_length=150)
     prompt_version_id = models.UUIDField(null=True)

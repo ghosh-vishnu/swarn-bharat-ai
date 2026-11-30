@@ -1,4 +1,6 @@
+import hashlib
 import re
+import secrets
 from datetime import timedelta
 
 import pytest
@@ -39,6 +41,10 @@ def login(client, email='student@example.com', password=PASSWORD):
 
 def delivered_token():
     return re.search(r'One-time token: (\S+)', mail.outbox[-1].body).group(1)
+
+
+def delivered_reset_otp():
+    return re.search(r'Your password reset OTP is: (\d{6})', mail.outbox[-1].body).group(1)
 
 
 def test_register_and_duplicate_email(client):
@@ -115,14 +121,67 @@ def test_password_reset_revokes_all_tokens(client, student):
     tokens = login(client)
     response = client.post('/api/v1/auth/password/forgot', {'email': student.email})
     assert response.status_code == 202
-    token = delivered_token()
-    assert client.post('/api/v1/auth/password/reset', {'token': token, 'password': '123'}).status_code == 400
+    otp = delivered_reset_otp()
+    assert client.post('/api/v1/auth/password/reset', {
+        'email': student.email, 'token': otp, 'password': '123',
+    }).status_code == 400
     new_password = 'Changed-strong-study-password-26!'
-    assert client.post('/api/v1/auth/password/reset', {'token': token, 'password': new_password}).status_code == 200
+    reset_payload = {'email': student.email.upper(), 'token': otp, 'password': new_password}
+    assert client.post('/api/v1/auth/password/reset', reset_payload).status_code == 200
     assert client.get('/api/v1/me').status_code == 401
     assert client.post('/api/v1/auth/refresh', {'refresh': tokens['refresh']}).status_code == 401
-    assert client.post('/api/v1/auth/password/reset', {'token': token, 'password': new_password}).status_code == 400
+    assert client.post('/api/v1/auth/password/reset', reset_payload).status_code == 400
     login(client, password=new_password)
+
+
+def test_reset_otp_expires_and_is_locked_after_five_wrong_attempts(client, student):
+    client.post('/api/v1/auth/password/forgot', {'email': student.email})
+    otp = delivered_reset_otp()
+    record = AccountToken.objects.get(user=student, purpose='reset')
+    assert len(otp) == 6 and otp.isdigit()
+    assert record.digest != hashlib.sha256(otp.encode()).hexdigest()
+
+    wrong_otp = '000000' if otp != '000000' else '000001'
+    payload = {'email': student.email, 'token': wrong_otp, 'password': 'Changed-strong-study-password-26!'}
+    for _ in range(5):
+        assert client.post('/api/v1/auth/password/reset', payload).status_code == 400
+    record.refresh_from_db()
+    assert record.failed_attempts == 5
+    assert record.consumed_at is not None
+    assert client.post('/api/v1/auth/password/reset', {
+        **payload, 'token': otp,
+    }).status_code == 400
+
+
+def test_reset_otp_expires(client, student):
+    client.post('/api/v1/auth/password/forgot', {'email': student.email})
+    otp = delivered_reset_otp()
+    AccountToken.objects.filter(user=student, purpose='reset').update(
+        expires_at=timezone.now() - timedelta(seconds=1)
+    )
+    response = client.post('/api/v1/auth/password/reset', {
+        'email': student.email.upper(),
+        'token': otp,
+        'password': 'Changed-strong-study-password-26!',
+    })
+    assert response.status_code == 400
+    assert response.data['token'] == 'Invalid or expired reset code.'
+
+
+def test_password_reset_accepts_legacy_opaque_token(client, student):
+    token = secrets.token_urlsafe(32)
+    AccountToken.objects.create(
+        user=student,
+        purpose='reset',
+        digest=hashlib.sha256(token.encode()).hexdigest(),
+        destination=student.email,
+        expires_at=timezone.now() + timedelta(minutes=10),
+    )
+    response = client.post('/api/v1/auth/password/reset', {
+        'token': token,
+        'password': 'Changed-strong-study-password-26!',
+    })
+    assert response.status_code == 200
 
 
 def test_reset_does_not_disclose_account_existence(client, student):
@@ -150,6 +209,48 @@ def test_admin_suspension_rejects_existing_tokens(client, student):
     assert client.get('/api/v1/me').status_code == 401
     assert client.post('/api/v1/auth/refresh', {'refresh': tokens['refresh']}).status_code == 401
     login(client)
+
+
+def test_admin_student_crud_uses_soft_deactivation(client):
+    regular = register_student({'email': 'regular@example.com', 'full_name': 'Regular', 'password': PASSWORD})
+    login(client, regular.email)
+    assert client.post('/api/v1/admin/students', {}, format='json').status_code == 403
+
+    admin = register_student({'email': 'crud-admin@example.com', 'full_name': 'Admin', 'password': PASSWORD})
+    admin.groups.add(Group.objects.get_or_create(name='admin')[0])
+    admin_client = APIClient()
+    login(admin_client, admin.email)
+
+    created = admin_client.post('/api/v1/admin/students', {
+        'email': 'managed@example.com',
+        'full_name': 'Managed Student',
+        'password': 'Managed-strong-study-password-26!',
+        'mobile': '+919876543210',
+    }, format='json')
+    assert created.status_code == 201, created.data
+    student_id = created.data['id']
+    assert created.data['email'] == 'managed@example.com'
+    assert 'password' not in created.data
+
+    updated = admin_client.patch(f'/api/v1/admin/students/{student_id}', {
+        'full_name': 'Updated Student',
+        'mobile': '+919876543211',
+    }, format='json')
+    assert updated.status_code == 200, updated.data
+    assert updated.data['full_name'] == 'Updated Student'
+    assert updated.data['mobile'] == '+919876543211'
+
+    deactivated = admin_client.delete(f'/api/v1/admin/students/{student_id}')
+    assert deactivated.status_code == 200
+    managed = User.objects.get(pk=student_id)
+    assert managed.status == User.Status.INACTIVE and not managed.is_active
+
+    restored = admin_client.patch(f'/api/v1/admin/students/{student_id}/status', {
+        'status': 'active',
+    }, format='json')
+    assert restored.status_code == 200
+    managed.refresh_from_db()
+    assert managed.status == User.Status.ACTIVE and managed.is_active
 
 
 def test_sms_adapter_and_missing_configuration(client, student, settings):
@@ -262,7 +363,7 @@ def test_reviewer_cannot_manage_student_accounts(client, student):
     assert IsContentReviewer().has_permission(request, None)
 
 
-def test_delivery_failure_is_controlled_and_rolls_back(client, student, monkeypatch):
+def test_delivery_failure_is_controlled_and_rolls_back(client, student, monkeypatch, caplog):
     login(client)
     client.post('/api/v1/auth/verification/request', {'channel': 'email'})
     old = AccountToken.objects.get()
@@ -274,6 +375,8 @@ def test_delivery_failure_is_controlled_and_rolls_back(client, student, monkeypa
     response = client.post('/api/v1/auth/verification/request', {'channel': 'email'})
     assert response.status_code == 503
     assert 'private SMTP' not in str(response.data)
+    assert 'OSError' in caplog.text
+    assert 'private SMTP failure details' not in caplog.text
     assert AccountToken.objects.count() == 1
     old.refresh_from_db()
     assert old.consumed_at is None

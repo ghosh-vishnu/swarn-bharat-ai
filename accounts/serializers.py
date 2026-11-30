@@ -114,7 +114,17 @@ class VerificationConfirmSerializer(VerificationRequestSerializer):
 
 class PasswordResetSerializer(serializers.Serializer):
     token = serializers.CharField(max_length=256)
+    email = serializers.EmailField(required=False)
     password = serializers.CharField(write_only=True, trim_whitespace=False, max_length=128)
+
+    def validate(self, attrs):
+        if 'email' in attrs:
+            attrs['email'] = attrs['email'].strip().lower()
+            if not attrs['token'].isdigit() or len(attrs['token']) != 6:
+                raise serializers.ValidationError(
+                    {'token': 'Enter the 6-digit code sent to your email.'}
+                )
+        return attrs
 
 
 class AccountStatusSerializer(serializers.Serializer):

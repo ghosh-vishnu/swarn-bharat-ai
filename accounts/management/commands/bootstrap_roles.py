@@ -21,9 +21,9 @@ class Command(BaseCommand):
                     )
                 )
             if name in ("admin", "content_reviewer"):
-                modules = ["knowledge", "prompts", "ai_tutor"]
+                modules = ["knowledge", "prompts", "ai_tutor", "assessments"]
                 if name == "admin":
-                    modules += ["ai_providers", "usage"]
+                    modules += ["ai_providers", "usage", "documents", "subscriptions", "reporting"]
                 group.permissions.add(
                     *Permission.objects.filter(
                         content_type__app_label__in=modules,

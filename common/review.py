@@ -51,7 +51,10 @@ def new_revision(parent, model, field, actor, data):
     number = (
         model.objects.filter(**{field: parent}).aggregate(n=Max("number"))["n"] or 0
     ) + 1
-    return model.objects.create(**{field: parent}, number=number, author=actor, **data)
+    instance = model.objects.create(**{field: parent}, number=number, author=actor, **data)
+    from reporting.services import audit
+    audit(actor, 'revision.create', instance)
+    return instance
 
 
 @transaction.atomic
@@ -71,6 +74,8 @@ def edit_revision(instance, actor, data):
         instance.tested_fingerprint = ""
         instance.tested_at = None
     instance.save()
+    from reporting.services import audit
+    audit(actor, 'revision.edit', instance)
     return instance
 
 
@@ -115,4 +120,6 @@ def transition(instance, field, actor, operation, note=""):
     else:
         raise ValidationError("Unknown review operation.")
     instance.save()
+    from reporting.services import audit
+    audit(actor, 'revision.' + operation, instance)
     return instance

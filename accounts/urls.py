@@ -14,5 +14,6 @@ urlpatterns = [
     path('me/preferences', views.PreferencesView.as_view()),
     path('me/onboarding/complete', views.OnboardingView.as_view()),
     path('admin/students', views.StudentListView.as_view()),
+    path('admin/students/<uuid:pk>', views.StudentDetailView.as_view()),
     path('admin/students/<uuid:pk>/status', views.StudentStatusView.as_view()),
 ]

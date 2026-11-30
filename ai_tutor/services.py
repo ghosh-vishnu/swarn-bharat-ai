@@ -51,6 +51,8 @@ class PreparedChat:
 def finalize(
     run_id, state, body="", error="", attempt_id=None, sources=None, answer_kind=None
 ):
+    owner_id = ChatRun.objects.values_list('owner_id', flat=True).get(pk=run_id)
+    get_user_model().objects.select_for_update().get(pk=owner_id)
     conversation_id = ChatRun.objects.values_list("conversation_id", flat=True).get(
         pk=run_id
     )
@@ -79,6 +81,9 @@ def finalize(
             )
     if run.usage_window_id:
         complete_reservation(run.usage_window_id, state == "completed")
+    if state != 'completed':
+        from subscriptions.services import refund
+        refund(run.owner, 'ai_chat', run.idempotency_key)
     Conversation.objects.filter(pk=run.conversation_id).update(
         updated_at=timezone.now()
     )
@@ -250,6 +255,8 @@ def prepare_chat(user, data):
             {"role": "assistant", "content": past.assistant_message.body},
         ]
     history.append({"role": "user", "content": data["message"]})
+    from subscriptions.services import consume
+    consume(user, 'ai_chat', data['request_id'])
     window = reserve(user)
     position = (conversation.messages.aggregate(n=Max("position"))["n"] or 0) + 1
     question = Message.objects.create(

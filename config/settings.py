@@ -1,4 +1,5 @@
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import environ
@@ -27,6 +28,11 @@ INSTALLED_APPS = [
     "prompts",
     "ai_tutor",
     "usage",
+    "documents",
+    "assessments",
+    "subscriptions",
+    "workspace",
+    "reporting",
 ]
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
@@ -37,6 +43,7 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "reporting.middleware.AdminAuditMiddleware",
 ]
 ROOT_URLCONF = "config.urls"
 TEMPLATES = [
@@ -150,7 +157,7 @@ SPECTACULAR_SETTINGS = {
     ],
 }
 CORS_ALLOWED_ORIGINS = env.list(
-    "CORS_ALLOWED_ORIGINS", default=["http://localhost:3000"]
+    "CORS_ALLOWED_ORIGINS", default=["http://localhost:3000", "http://localhost:5173", "http://127.0.0.1:5173"]
 )
 CSRF_TRUSTED_ORIGINS = env.list("CSRF_TRUSTED_ORIGINS", default=[])
 LANGUAGE_CODE = env("DJANGO_LANGUAGE_CODE", default="en-in")
@@ -173,8 +180,17 @@ if EMAIL_USE_TLS and EMAIL_USE_SSL:
         "Choose either EMAIL_USE_TLS or EMAIL_USE_SSL, not both."
     )
 EMAIL_TIMEOUT = env.int("EMAIL_TIMEOUT", default=10)
-DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="noreply@localhost")
+DEFAULT_FROM_EMAIL = env(
+    "DEFAULT_FROM_EMAIL", default=EMAIL_HOST_USER or "noreply@localhost"
+)
+if (
+    EMAIL_BACKEND == "django.core.mail.backends.smtp.EmailBackend"
+    and EMAIL_HOST_USER
+    and DEFAULT_FROM_EMAIL.endswith("@localhost")
+):
+    DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
 ACCOUNT_TOKEN_TTL_MINUTES = env.int("ACCOUNT_TOKEN_TTL_MINUTES", default=30)
+PASSWORD_RESET_OTP_TTL_MINUTES = env.int("PASSWORD_RESET_OTP_TTL_MINUTES", default=10)
 SMS_BACKEND = env("SMS_BACKEND", default="")
 
 # Provider secrets never enter database configuration, serializers or logs.
@@ -206,3 +222,79 @@ if any(
     )
 ):
     raise ImproperlyConfigured("AI safety limits must be positive.")
+
+# Commercial access can be enabled once real plans have been configured.
+SUBSCRIPTIONS_ENFORCED = env.bool('SUBSCRIPTIONS_ENFORCED', default=not DEBUG)
+DOCUMENT_MAX_BYTES = env.int('DOCUMENT_MAX_BYTES', default=20 * 1024 * 1024)
+DOCUMENT_USER_STORAGE_BYTES = env.int('DOCUMENT_USER_STORAGE_BYTES', default=200 * 1024 * 1024)
+DOCUMENT_MAX_EXPANDED_BYTES = env.int('DOCUMENT_MAX_EXPANDED_BYTES', default=100 * 1024 * 1024)
+DOCUMENT_MAX_PAGES = env.int('DOCUMENT_MAX_PAGES', default=500)
+DOCUMENT_MAX_TEXT_CHARS = env.int('DOCUMENT_MAX_TEXT_CHARS', default=2000000)
+DOCUMENT_CHUNK_CHARS = env.int('DOCUMENT_CHUNK_CHARS', default=1800)
+DOCUMENT_CHUNK_OVERLAP = env.int('DOCUMENT_CHUNK_OVERLAP', default=200)
+DOCUMENT_MAX_CHUNKS = env.int('DOCUMENT_MAX_CHUNKS', default=2000)
+DOCUMENT_MAX_PROCESS_ATTEMPTS = env.int('DOCUMENT_MAX_PROCESS_ATTEMPTS', default=4)
+DOCUMENT_OCR_MIN_CHARS = env.int('DOCUMENT_OCR_MIN_CHARS', default=20)
+DOCUMENT_PARSE_TIMEOUT = env.int('DOCUMENT_PARSE_TIMEOUT', default=120)
+DOCUMENT_SCAN_BACKEND = env('DOCUMENT_SCAN_BACKEND', default='clamav')
+CLAMAV_HOST = env('CLAMAV_HOST', default='127.0.0.1')
+CLAMAV_PORT = env.int('CLAMAV_PORT', default=3310)
+OCR_LANGUAGES = env('OCR_LANGUAGES', default='eng+hin')
+TESSDATA_PATH = env('TESSDATA_PATH', default='')
+TIKA_URL = env('TIKA_URL', default='')
+EMBEDDING_API_URL = env('EMBEDDING_API_URL', default='')
+EMBEDDING_API_KEY = env('EMBEDDING_API_KEY', default='')
+EMBEDDING_MODEL = env('EMBEDDING_MODEL', default='')
+EMBEDDING_DIMENSIONS = env.int('EMBEDDING_DIMENSIONS', default=1536)
+EMBEDDING_BATCH_SIZE = env.int('EMBEDDING_BATCH_SIZE', default=32)
+EMBEDDING_TIMEOUT = env.int('EMBEDDING_TIMEOUT', default=60)
+RAG_MAX_COSINE_DISTANCE = env.float('RAG_MAX_COSINE_DISTANCE', default=0.5)
+RAG_SOURCE_LIMIT = env.int('RAG_SOURCE_LIMIT', default=6)
+ANALYTICS_MINIMUM_ANSWERS = env.int('ANALYTICS_MINIMUM_ANSWERS', default=3)
+ANALYTICS_WEAK_ACCURACY = env.int('ANALYTICS_WEAK_ACCURACY', default=60)
+ANALYTICS_RECOMMENDATION_LIMIT = env.int('ANALYTICS_RECOMMENDATION_LIMIT', default=5)
+if not 0 <= DOCUMENT_CHUNK_OVERLAP < DOCUMENT_CHUNK_CHARS or not 0 <= RAG_MAX_COSINE_DISTANCE <= 2:
+    raise ImproperlyConfigured('Invalid document chunk overlap or retrieval threshold.')
+if any(v <= 0 for v in [DOCUMENT_MAX_BYTES, DOCUMENT_MAX_PAGES, DOCUMENT_MAX_TEXT_CHARS, DOCUMENT_MAX_CHUNKS, EMBEDDING_DIMENSIONS, EMBEDDING_BATCH_SIZE, EMBEDDING_TIMEOUT, RAG_SOURCE_LIMIT]):
+    raise ImproperlyConfigured('Document limits must be positive.')
+STORAGES = {
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+    'documents': {'BACKEND': 'django.core.files.storage.FileSystemStorage', 'OPTIONS': {'location': BASE_DIR / 'private_documents'}},
+}
+if env('DOCUMENT_STORAGE_BACKEND', default='local') == 's3':
+    STORAGES['documents'] = {
+        'BACKEND': 'storages.backends.s3.S3Storage',
+        'OPTIONS': {
+            'bucket_name': env('DOCUMENT_S3_BUCKET'),
+            'endpoint_url': env('DOCUMENT_S3_ENDPOINT', default=None),
+            'region_name': env('DOCUMENT_S3_REGION', default=None),
+            'access_key': env('DOCUMENT_S3_ACCESS_KEY', default=None),
+            'secret_key': env('DOCUMENT_S3_SECRET_KEY', default=None),
+            'default_acl': None, 'querystring_auth': True,
+            'file_overwrite': False, 'custom_domain': None,
+        },
+    }
+CELERY_BROKER_URL = env('CELERY_BROKER_URL', default=REDIS_URL or 'redis://127.0.0.1:6379/2')
+CELERY_TASK_SERIALIZER = 'json'
+CELERY_ACCEPT_CONTENT = ['json']
+CELERY_TASK_IGNORE_RESULT = True
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
+CELERY_TASK_PUBLISH_RETRY = False
+CELERY_BEAT_SCHEDULE = {
+    'recover-document-answers': {'task':'documents.tasks.recover_document_answers','schedule':60.0},
+    'recover-document-jobs': {'task': 'documents.tasks.recover_document_jobs', 'schedule': 60.0},
+    'expire-assessments': {'task': 'assessments.tasks.expire_attempts', 'schedule': 30.0},
+    'expire-subscriptions': {'task': 'subscriptions.tasks.expire_subscriptions', 'schedule': 60.0},
+    'recover-generations': {'task': 'assessments.tasks.recover_generations', 'schedule': 60.0},
+}
+
+SPECTACULAR_SETTINGS["ENUM_NAME_OVERRIDES"].update({
+"QuestionKindEnum": [(x,x) for x in ["mcq","short","descriptive","technical"]],
+"AssessmentKindEnum": [(x,x) for x in ["quiz","mock"]],
+"WorkspaceKindEnum": [(x,x) for x in ["note","revision","topic","question","answer","conversation","document"]],
+"QuestionDifficultyEnum": [(x,x) for x in ["beginner","intermediate","advanced"]],
+})
+
+EMBEDDING_INPUT_RATE = Decimal(env('EMBEDDING_INPUT_RATE')) if env('EMBEDDING_INPUT_RATE',default='') else None
+EMBEDDING_CURRENCY = env("EMBEDDING_CURRENCY", default="")
