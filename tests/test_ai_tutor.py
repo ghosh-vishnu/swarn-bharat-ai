@@ -10,6 +10,9 @@ from ai_providers.adapters import Event, ProviderError
 from ai_providers.models import ModelConfig, TaskRoute
 from ai_tutor.models import AnswerFeedback, ChatRun, Conversation, MessageSource
 from ai_tutor.services import answer_chat, prepare_chat, recover_expired
+from knowledge.models import ContentVersion, LearningContent, Subject, Topic
+from subscriptions.models import Plan
+from subscriptions.services import activate
 from usage.models import UsageAttempt, UsageWindow
 
 from .conftest import authenticated
@@ -139,6 +142,106 @@ def test_knowledge_citations_and_unreviewed_content(phase2):
         ).status_code
         == 400
     )
+
+
+def test_chat_is_bound_to_selected_domain_and_conversation(phase2):
+    student = phase2["student"]
+    client = authenticated(student)
+    subject = phase2["subject"]
+    topic = phase2["topic"]
+    response = client.post(
+        "/api/v1/ai/chat",
+        chat_data(
+            mode="knowledge",
+            subject_id=str(subject.pk),
+            topic_id=str(topic.pk),
+        ),
+        format="json",
+    )
+    assert response.status_code == 200, response.data
+    conversation = Conversation.objects.get(pk=response.data["conversation"])
+    assert conversation.subject_id == subject.pk
+    assert f"Selected domain={subject.name}" in phase2["calls"][-1][1]
+
+    other = Subject.objects.create(name="Mathematics", slug="mathematics")
+    mismatch = client.post(
+        "/api/v1/ai/chat",
+        chat_data(
+            mode="knowledge",
+            subject_id=str(other.pk),
+            topic_id=str(topic.pk),
+        ),
+        format="json",
+    )
+    assert mismatch.status_code == 400
+    switched = client.post(
+        "/api/v1/ai/chat",
+        chat_data(
+            subject_id=str(other.pk),
+            conversation_id=str(conversation.pk),
+        ),
+        format="json",
+    )
+    assert switched.status_code == 400
+
+
+def test_chat_requires_domain_when_subscriptions_are_enforced(phase2, settings):
+    settings.SUBSCRIPTIONS_ENFORCED = True
+    student = phase2["student"]
+    client = authenticated(student)
+    response = client.post(
+        "/api/v1/ai/chat", chat_data(), format="json"
+    )
+    assert response.status_code == 400
+    assert "subject_id" in response.data
+
+    subject = phase2["subject"]
+    plan = Plan.objects.create(
+        subject=subject,
+        name="AI chat plan",
+        code="ai-chat-plan",
+        duration_days=30,
+        price=0,
+        currency="INR",
+        entitlements={"ai_chat": 2},
+    )
+    activate(phase2["admin"], student, plan)
+    allowed = client.post(
+        "/api/v1/ai/chat",
+        chat_data(subject_id=str(subject.pk)),
+        format="json",
+    )
+    assert allowed.status_code == 200, allowed.data
+
+    other = Subject.objects.create(name="Mathematics", slug="math-chat")
+    topic = Topic.objects.create(subject=other, name="Algebra", slug="algebra")
+    content = LearningContent.objects.create(topic=topic)
+    version = ContentVersion.objects.create(
+        content=content,
+        number=1,
+        title="Algebra",
+        explanation="Algebra studies symbols and the rules for manipulating them.",
+        author=phase2["author"],
+        reviewer=phase2["reviewer"],
+        status="published",
+        published_at=timezone.now(),
+        sources=[
+            {
+                "title": "Academy algebra lesson",
+                "url": "https://academy.example/algebra",
+                "license": "Academy original",
+                "attribution": "Swarn Bharat",
+            }
+        ],
+    )
+    content.active_version = version
+    content.save()
+    denied = client.post(
+        "/api/v1/ai/chat",
+        chat_data(subject_id=str(other.pk)),
+        format="json",
+    )
+    assert denied.status_code == 403
 
 
 def test_missing_evidence_returns_safe_localized_answer(phase2):

@@ -106,12 +106,38 @@ class StudentProfile(TimestampedModel):
         HINGLISH = 'hinglish', 'Hinglish'
 
     user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='profile')
+    institution = models.CharField(max_length=200, blank=True)
     qualification = models.CharField(max_length=150, blank=True)
     course = models.CharField(max_length=150, blank=True)
+    department = models.CharField(max_length=150, blank=True)
+    semester = models.CharField(max_length=50, blank=True)
+    academic_history = models.TextField(blank=True)
+    career_interests = models.TextField(blank=True)
     ai_experience = models.CharField(max_length=20, choices=Experience.choices, default=Experience.BEGINNER)
     learning_goal = models.CharField(max_length=1000, blank=True)
     preferred_language = models.CharField(max_length=10, choices=Language.choices, default=Language.ENGLISH)
     onboarding_completed_at = models.DateTimeField(null=True, blank=True)
+
+
+class Qualification(TimestampedModel):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='qualifications')
+    degree = models.CharField(max_length=150)
+    institution = models.CharField(max_length=200)
+    field_of_study = models.CharField(max_length=150)
+    department = models.CharField(max_length=150, blank=True)
+    start_year = models.PositiveSmallIntegerField()
+    end_year = models.PositiveSmallIntegerField(null=True, blank=True)
+    status = models.CharField(max_length=16, choices=[('in_progress', 'In progress'), ('completed', 'Completed')])
+    grade = models.CharField(max_length=80, blank=True)
+    is_primary = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ['-is_primary', '-start_year', '-created_at', '-id']
+        constraints = [
+            models.UniqueConstraint(fields=['owner'], condition=models.Q(is_primary=True), name='one_primary_qualification'),
+            models.CheckConstraint(condition=models.Q(start_year__gte=1900) & (models.Q(end_year__isnull=True) | models.Q(end_year__gte=models.F('start_year'))), name='qualification_valid_years'),
+            models.CheckConstraint(condition=models.Q(status='in_progress') | models.Q(status='completed', end_year__isnull=False), name='qualification_valid_status'),
+        ]
 
 
 class AccountToken(TimestampedModel):

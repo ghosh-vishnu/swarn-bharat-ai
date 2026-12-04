@@ -6,14 +6,15 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
-from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from common.permissions import IsAcademyAdmin
+
 from . import serializers as s
 from . import services
-from .models import User
+from .models import Qualification, User
 
 
 class PublicAuthMixin:
@@ -54,7 +55,7 @@ class MeView(generics.RetrieveAPIView):
     serializer_class = s.UserSerializer
 
     def get_object(self):
-        return User.objects.select_related('profile').prefetch_related('groups').get(pk=self.request.user.pk)
+        return User.objects.select_related('profile').prefetch_related('groups', 'qualifications').get(pk=self.request.user.pk)
 
     @extend_schema(request=s.IdentityUpdateSerializer, responses=s.UserSerializer)
     def patch(self, request):
@@ -71,6 +72,33 @@ class PreferencesView(APIView):
         serializer.is_valid(raise_exception=True)
         profile = services.update_preferences(request.user, serializer.validated_data)
         return Response(s.ProfileSerializer(profile).data)
+
+
+class QualificationListView(generics.ListCreateAPIView):
+    serializer_class = s.QualificationSerializer
+
+    def get_queryset(self):
+        return Qualification.objects.filter(owner=self.request.user)
+
+
+class QualificationDetailView(generics.RetrieveUpdateDestroyAPIView):
+    serializer_class = s.QualificationSerializer
+    http_method_names = ['get', 'patch', 'delete', 'head', 'options']
+
+    def get_queryset(self):
+        return Qualification.objects.filter(owner=self.request.user)
+
+    def perform_destroy(self, instance):
+        from .profiles import delete_qualification
+        delete_qualification(self.request.user, instance)
+
+
+class ProfileCompletenessView(APIView):
+    serializer_class = s.CompletenessSerializer
+
+    def get(self, request):
+        from .profiles import completeness
+        return Response(completeness(request.user))
 
 
 class OnboardingView(APIView):
@@ -129,10 +157,18 @@ class ResetPasswordView(PublicAuthMixin, APIView):
         return Response({'detail': 'Password reset completed.'})
 
 
-class StudentListView(generics.ListCreateAPIView):
+class StudentQuerysetMixin:
+    def get_queryset(self):
+        return (
+            User.objects.filter(is_superuser=False, is_staff=False, groups__name='student')
+            .exclude(groups__name__in=['admin', 'content_reviewer'])
+            .select_related('profile').prefetch_related('groups', 'qualifications').order_by('-date_joined', 'pk')
+        )
+
+
+class StudentListView(StudentQuerysetMixin, generics.ListCreateAPIView):
     permission_classes = [IsAcademyAdmin]
     serializer_class = s.UserSerializer
-    queryset = User.objects.filter(is_superuser=False, groups__name='student').select_related('profile').prefetch_related('groups').order_by('-date_joined')
 
     @extend_schema(request=s.RegistrationSerializer, responses=s.UserSerializer)
     def create(self, request, *args, **kwargs):
@@ -142,18 +178,27 @@ class StudentListView(generics.ListCreateAPIView):
         return Response(s.UserSerializer(user).data, status=status.HTTP_201_CREATED)
 
 
-class StudentDetailView(generics.GenericAPIView):
+class StudentDetailView(StudentQuerysetMixin, generics.GenericAPIView):
     permission_classes = [IsAcademyAdmin]
-    serializer_class = s.IdentityUpdateSerializer
-    queryset = User.objects.filter(is_superuser=False, is_staff=False, groups__name='student').exclude(groups__name__in=['admin', 'content_reviewer'])
+    serializer_class = s.StudentAdminUpdateSerializer
 
-    @extend_schema(request=s.IdentityUpdateSerializer, responses=s.UserSerializer)
+    @extend_schema(responses=s.UserSerializer)
+    def get(self, request, pk):
+        return Response(s.UserSerializer(self.get_object()).data)
+
+    @extend_schema(request=s.StudentAdminUpdateSerializer, responses=s.UserSerializer)
     @transaction.atomic
     def patch(self, request, pk):
         user = self.get_object()
         serializer = self.get_serializer(user, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
-        user = services.update_identity(user, serializer.validated_data)
+        values = serializer.validated_data.copy()
+        profile_data = values.pop('profile', None)
+        if values:
+            user = services.update_identity(user, values)
+        if profile_data is not None:
+            services.update_preferences(user, profile_data)
+        user = User.objects.select_related('profile').prefetch_related('groups').get(pk=user.pk)
         return Response(s.UserSerializer(user).data)
 
     @extend_schema(responses=s.UserSerializer)
@@ -163,10 +208,9 @@ class StudentDetailView(generics.GenericAPIView):
         return Response(s.UserSerializer(user).data)
 
 
-class StudentStatusView(generics.GenericAPIView):
+class StudentStatusView(StudentQuerysetMixin, generics.GenericAPIView):
     permission_classes = [IsAcademyAdmin]
     serializer_class = s.AccountStatusSerializer
-    queryset = User.objects.filter(is_superuser=False, is_staff=False, groups__name='student').exclude(groups__name__in=['admin', 'content_reviewer'])
 
     @extend_schema(responses=s.UserSerializer)
     @transaction.atomic

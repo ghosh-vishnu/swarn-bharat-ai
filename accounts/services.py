@@ -1,6 +1,6 @@
 import hashlib
-import secrets
 import logging
+import secrets
 from datetime import timedelta
 
 from django.conf import settings
@@ -10,7 +10,10 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 from django.utils.module_loading import import_string
 from rest_framework.exceptions import APIException, ValidationError
-from rest_framework_simplejwt.token_blacklist.models import OutstandingToken, BlacklistedToken
+from rest_framework_simplejwt.token_blacklist.models import (
+    BlacklistedToken,
+    OutstandingToken,
+)
 
 from .models import AccountToken, StudentProfile, User
 
@@ -30,12 +33,17 @@ class DeliveryUnavailable(APIException):
 
 
 @transaction.atomic
-def register_student(validated_data):
+def register_student(validated_data, profile_data=None):
     try:
         with transaction.atomic():
             user = User.objects.create_user(**validated_data)
             group, _ = Group.objects.get_or_create(name='student')
             user.groups.add(group)
+            if profile_data:
+                profile = StudentProfile.objects.select_for_update().get(user=user)
+                for field, value in profile_data.items():
+                    setattr(profile, field, value)
+                profile.save()
     except IntegrityError:
         raise ValidationError({'detail': 'An account with these details already exists.'})
     return user
@@ -43,6 +51,7 @@ def register_student(validated_data):
 
 @transaction.atomic
 def update_preferences(user, data):
+    User.objects.select_for_update().get(pk=user.pk)
     profile = StudentProfile.objects.select_for_update().get(user=user)
     for field, value in data.items():
         setattr(profile, field, value)
@@ -50,6 +59,13 @@ def update_preferences(user, data):
     if not all(getattr(profile, field).strip() for field in required):
         profile.onboarding_completed_at = None
     profile.save()
+    from .models import Qualification
+    from .profiles import ACADEMIC_FIELDS
+    changes = {source: data[destination] for source, destination in ACADEMIC_FIELDS.items() if destination in data}
+    if changes:
+        if any(not value.strip() for key, value in changes.items() if key != 'department') and Qualification.objects.filter(owner=user, is_primary=True).exists():
+            raise ValidationError('Primary qualification fields cannot be blank; edit or delete the qualification instead.')
+        Qualification.objects.filter(owner=user, is_primary=True).update(**changes, updated_at=timezone.now())
     return profile
 
 

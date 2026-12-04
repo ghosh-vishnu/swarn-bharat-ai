@@ -10,3 +10,5 @@ __pycache__/
 media/
 staticfiles/
 schema.yml
+# Microsoft Excel temporary lock files
+~$*

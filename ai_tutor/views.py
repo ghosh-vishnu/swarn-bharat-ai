@@ -188,7 +188,7 @@ class ConversationViewSet(
     @action(detail=True, methods=["get"], serializer_class=s.MessageSerializer)
     def messages(self, request, pk=None):
         conversation = self.get_object()
-        messages = conversation.messages.prefetch_related("sources").order_by(
+        messages = conversation.messages.prefetch_related("sources", 'images').order_by(
             "position"
         )
         page = self.paginate_queryset(messages)

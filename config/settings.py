@@ -32,6 +32,14 @@ INSTALLED_APPS = [
     "assessments",
     "subscriptions",
     "workspace",
+    "student_tools",
+    'coursework',
+    'coding',
+    'careers',
+    'skills',
+    'universities',
+    'portfolio',
+    'communication',
     "reporting",
 ]
 MIDDLEWARE = [
@@ -150,6 +158,7 @@ SPECTACULAR_SETTINGS = {
             ("advanced", "Advanced"),
         ],
         "LanguageEnum": [("en", "English"), ("hi", "Hindi"), ("hinglish", "Hinglish")],
+        "LanguageCodeEnum": [("en", "en"), ("hi", "hi"), ("hinglish", "hinglish")],
     },
     "POSTPROCESSING_HOOKS": [
         "drf_spectacular.hooks.postprocess_schema_enums",
@@ -282,6 +291,16 @@ CELERY_TASK_IGNORE_RESULT = True
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 CELERY_TASK_PUBLISH_RETRY = False
 CELERY_BEAT_SCHEDULE = {
+    'expire-skill-attempts': {'task': 'skills.tasks.expire_skill_attempts', 'schedule': 30.0},
+    'recover-communication': {'task': 'communication.tasks.recover_assessments', 'schedule': 60.0},
+    'recover-coding-jobs': {'task': 'coding.tasks.recover_executions', 'schedule': 15.0},
+    'recover-coursework-feedback': {'task': 'coursework.tasks.recover_feedback', 'schedule': 60.0},
+    'recover-note-generations': {'task': 'workspace.tasks.recover_note_generations', 'schedule': 60.0},
+    'recover-tutor-media': {'task': 'ai_tutor.tasks.recover_tutor_media', 'schedule': 60.0},
+    'index-academic-search': {'task': 'knowledge.tasks.index_academic_search', 'schedule': 3600.0},
+    'learning-reminders': {'task': 'reporting.tasks.generate_intelligent_reminders', 'schedule': 3600.0},
+    'recover-intelligence': {'task': 'reporting.tasks.recover_intelligence_reports', 'schedule': 60.0},
+    'student-reminders': {'task': 'reporting.tasks.generate_student_reminders', 'schedule': 60.0},
     'recover-document-answers': {'task':'documents.tasks.recover_document_answers','schedule':60.0},
     'recover-document-jobs': {'task': 'documents.tasks.recover_document_jobs', 'schedule': 60.0},
     'expire-assessments': {'task': 'assessments.tasks.expire_attempts', 'schedule': 30.0},
@@ -290,7 +309,7 @@ CELERY_BEAT_SCHEDULE = {
 }
 
 SPECTACULAR_SETTINGS["ENUM_NAME_OVERRIDES"].update({
-"QuestionKindEnum": [(x,x) for x in ["mcq","short","descriptive","technical"]],
+"QuestionKindEnum": [(x,x) for x in ["mcq","short","descriptive","numerical","technical"]],
 "AssessmentKindEnum": [(x,x) for x in ["quiz","mock"]],
 "WorkspaceKindEnum": [(x,x) for x in ["note","revision","topic","question","answer","conversation","document"]],
 "QuestionDifficultyEnum": [(x,x) for x in ["beginner","intermediate","advanced"]],
@@ -298,3 +317,49 @@ SPECTACULAR_SETTINGS["ENUM_NAME_OVERRIDES"].update({
 
 EMBEDDING_INPUT_RATE = Decimal(env('EMBEDDING_INPUT_RATE')) if env('EMBEDDING_INPUT_RATE',default='') else None
 EMBEDDING_CURRENCY = env("EMBEDDING_CURRENCY", default="")
+SEARCH_MIN_SIMILARITY = env.float('SEARCH_MIN_SIMILARITY', default=0.25)
+TUTOR_TRANSCRIPTION_MODEL = env('TUTOR_TRANSCRIPTION_MODEL', default='')
+TUTOR_SPEECH_MODEL = env('TUTOR_SPEECH_MODEL', default='')
+TUTOR_SPEECH_VOICE = env('TUTOR_SPEECH_VOICE', default='')
+TUTOR_IMAGE_MAX_BYTES = env.int('TUTOR_IMAGE_MAX_BYTES', default=5_000_000)
+TUTOR_IMAGE_STORAGE_BYTES = env.int('TUTOR_IMAGE_STORAGE_BYTES', default=20_000_000)
+TUTOR_AUDIO_MAX_BYTES = env.int('TUTOR_AUDIO_MAX_BYTES', default=10_000_000)
+
+NOTES_MAX_PER_USER = env.int('NOTES_MAX_PER_USER', default=500)
+NOTES_MAX_SOURCE_CHARS = env.int('NOTES_MAX_SOURCE_CHARS', default=120000)
+NOTES_MAX_OUTPUT_CHARS = env.int('NOTES_MAX_OUTPUT_CHARS', default=50000)
+NOTES_BATCH_CHARS = env.int('NOTES_BATCH_CHARS', default=12000)
+NOTES_MAX_STEPS = env.int('NOTES_MAX_STEPS', default=12)
+NOTES_QUEUE_TIMEOUT_SECONDS = env.int('NOTES_QUEUE_TIMEOUT_SECONDS', default=900)
+if min(NOTES_MAX_PER_USER, NOTES_MAX_SOURCE_CHARS, NOTES_MAX_OUTPUT_CHARS, NOTES_MAX_STEPS, NOTES_QUEUE_TIMEOUT_SECONDS) <= 0 or NOTES_BATCH_CHARS < 2000:
+    raise ImproperlyConfigured('Notes limits must be positive; batch size must be at least 2000 characters.')
+
+# Remote isolated executor only; no local execution fallback.
+CODING_SANDBOX_URL = env('CODING_SANDBOX_URL', default='').rstrip('/')
+CODING_SANDBOX_TOKEN = env('CODING_SANDBOX_TOKEN', default='')
+CODING_SANDBOX_ISOLATION_CONFIRMED = env.bool('CODING_SANDBOX_ISOLATION_CONFIRMED', default=False)
+CODING_LANGUAGE_IDS = env.list('CODING_LANGUAGE_IDS', default=[])
+CODING_SOURCE_MAX_BYTES = 64000
+CODING_STDIN_MAX_BYTES = 16000
+CODING_OUTPUT_MAX_BYTES = 64000
+CODING_CPU_SECONDS = 2
+CODING_WALL_SECONDS = 5
+CODING_MEMORY_KB = 131072
+CODING_MAX_CONCURRENT = 2
+CODING_DAILY_LIMIT = 100
+CODING_JOB_TIMEOUT = 180
+
+SPECTACULAR_SETTINGS['ENUM_NAME_OVERRIDES'].update({
+    'CourseworkWorkStatusEnum': [(x,x) for x in ['draft','published','archived']],
+    'CourseworkSubmissionStatusEnum': [(x,x) for x in ['draft','submitted','reviewed']],
+    'CourseworkInputStatusEnum': [(x,x) for x in ['draft','submitted']],
+    'LearningCompletionStateEnum': [('active','Active'), ('completed','Completed')],
+    'GenerationStateEnum': [('running','Running'), ('completed','Completed'), ('failed','Failed')],
+    'SkillRelationshipKindEnum': [('prerequisite','Prerequisite'), ('related','Related'), ('part_of','Part of')],
+    'SkillAttemptStateEnum': [('running','Running'), ('submitted','Submitted')],
+    'ReadinessPolicyStatusEnum': [('draft','Draft'), ('approved','Approved'), ('retired','Retired')],
+    'SkillAssessmentStatusEnum': [('draft','Draft'), ('published','Published'), ('archived','Archived')],
+    'PassportEvidenceKindEnum': [('skill_assessment','Skill assessment'), ('course','Course completion'), ('project','Project submission'), ('certificate','Certificate')],
+    'FacultyFeedbackKindEnum': [('academic','Academic'), ('mentoring','Mentoring')],
+    'InstitutionMemberRoleEnum': [('institution_admin','Institution administrator'), ('faculty','Faculty'), ('mentor','Mentor'), ('student','Student')],
+})

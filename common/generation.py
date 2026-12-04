@@ -50,8 +50,10 @@ async def _collect(routes, system, question, **kwargs):
         await stream.aclose()
 
 
-def collect(user, request_id, task, variables, question):
+def collect(user, request_id, task, variables, question, *, expected_prompt_id=None):
     version, routes, system = prepare(task, variables)
+    if expected_prompt_id is not None and version.pk != expected_prompt_id:
+        raise GenerationUnavailable('The approved prompt changed during generation. Use a new request ID.')
     from usage.services import complete_reservation, reserve
 
     window = reserve(user)

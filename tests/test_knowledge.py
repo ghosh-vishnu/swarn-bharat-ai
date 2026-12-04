@@ -151,5 +151,8 @@ def test_seed_is_idempotent_and_does_not_publish(academy_users):
     from prompts.models import PromptTemplate, PromptVersion
 
     assert Subject.objects.count() == 14
-    assert PromptTemplate.objects.count() == PromptVersion.objects.count() == 5
+    from ai_providers.models import Task
+    assert set(PromptTemplate.objects.values_list('task', flat=True)) == set(Task.values)
+    assert PromptTemplate.objects.count() == PromptVersion.objects.count() == len(Task)
+    assert 'evidence_refs' in PromptVersion.objects.get(template__task=Task.PROFILE).instructions
     assert PromptTemplate.objects.filter(active_version__isnull=False).count() == 0

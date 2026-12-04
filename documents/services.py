@@ -8,7 +8,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.files.base import ContentFile
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -50,7 +50,7 @@ def enqueue(job_id):
         )
 
 
-def upload(user, file):
+def upload(user, file, classification=None):
     extension = Path(file.name).suffix.lower().lstrip(".")
     if (
         extension not in {"pdf", "docx", "ppt", "pptx", "txt"}
@@ -83,8 +83,9 @@ def upload(user, file):
                 file_type=extension,
                 size=len(data),
                 sha256=hashlib.sha256(data).hexdigest(),
+                **(classification or {}),
             )
-            consume(user, "document_process", doc.generation)
+            consume(user, "document_process", doc.generation, subject=doc.subject_id)
             job = ProcessingJob.objects.create(document=doc, generation=doc.generation)
             transaction.on_commit(lambda: enqueue(job.pk))
             from reporting.services import audit
@@ -103,7 +104,7 @@ def reprocess(user, pk):
     if doc.state in {"pending", "processing", "deleting"}:
         raise Conflict("Document already processing or deleting.")
     doc.generation = uuid.uuid4()
-    consume(user, "document_process", doc.generation)
+    consume(user, "document_process", doc.generation, subject=doc.subject_id)
     doc.state = "pending"
     doc.error_code = ""
     doc.save()
@@ -116,14 +117,15 @@ def reprocess(user, pk):
 def delete(user, pk):
     get_user_model().objects.select_for_update().get(pk=user.pk)
     doc = get_object_or_404(Document.objects.select_for_update(), owner=user, pk=pk)
-    if DocumentAnswer.objects.filter(
-        document=doc, state="running", deadline__gt=timezone.now()
-    ).exists():
+    if DocumentAnswer.objects.filter(Q(document=doc) | Q(documents=doc), state="running", deadline__gt=timezone.now()).exists():
         raise Conflict("Wait for active document answers before deleting.")
+    for run in DocumentAnswer.objects.filter(Q(document=doc) | Q(documents=doc), state='running').distinct():
+        fail_answer(run.pk, 'request_expired')
     doc.state = "deleting"
     doc.save(update_fields=["state", "updated_at"])
     doc.chunks.all().delete()
-    doc.answers.all().delete()
+    DocumentAnswer.objects.filter(Q(document=doc) | Q(documents=doc)).delete()
+    doc.conversations.all().delete()
     from reporting.services import audit
 
     audit(user, "document.delete", doc)
@@ -146,14 +148,20 @@ def delete(user, pk):
 
 
 @transaction.atomic
-def reserve_answer(user, document_id, request_id, question, language):
+def reserve_answer(user, document_id, request_id, question, language, *, conversation=None, operation='ask'):
     get_user_model().objects.select_for_update().get(pk=user.pk)
+    if conversation:
+        from .models import DocumentConversation
+        conversation = get_object_or_404(DocumentConversation.objects.select_for_update(), owner=user, pk=conversation.pk)
     doc = get_object_or_404(
         Document.objects.select_for_update(), owner=user, pk=document_id
     )
-    fingerprint = hashlib.sha256(
-        f"{document_id}|{question}|{language}".encode()
-    ).hexdigest()
+    scope = list(conversation.documents.order_by('id')) if conversation else [doc]
+    scope = list(Document.objects.select_for_update().filter(owner=user, pk__in=[item.pk for item in scope]).order_by('id'))
+    raw = f"{document_id}|{question}|{language}"
+    if conversation or operation != 'ask':
+        raw += f"|{getattr(conversation, 'pk', '')}|{operation}|{','.join(str(item.pk) for item in scope)}"
+    fingerprint = hashlib.sha256(raw.encode()).hexdigest()
     old = DocumentAnswer.objects.filter(owner=user, request_id=request_id).first()
     if old:
         if old.payload_hash != fingerprint:
@@ -167,9 +175,9 @@ def reserve_answer(user, document_id, request_id, question, language):
                 return old, True
             raise Conflict("Document answer is already running.")
         return old, True
-    if doc.state != "completed":
+    if not scope or any(item.state != 'completed' for item in scope):
         raise Conflict("Document is not ready.")
-    if not scan_cleared(doc):
+    if any(not scan_cleared(item) for item in scope):
         raise Conflict("Document requires a clean malware scan before use.")
     if (
         DocumentAnswer.objects.filter(
@@ -184,7 +192,10 @@ def reserve_answer(user, document_id, request_id, question, language):
         user=user, feature="document_qa", request_id=request_id
     ).exists():
         raise Conflict("Deleted document history already used this request key.")
-    consume(user, "document_qa", request_id)
+    if len({item.subject_id for item in scope if item.subject_id}) > 1:
+        raise ValidationError('Conversation documents must belong to one subject.')
+    subject_id = next((item.subject_id for item in scope if item.subject_id), None)
+    consume(user, "document_qa", request_id, subject=subject_id)
     answer = DocumentAnswer.objects.create(
         document=doc,
         owner=user,
@@ -192,7 +203,24 @@ def reserve_answer(user, document_id, request_id, question, language):
         payload_hash=fingerprint,
         question=question,
         generation=doc.generation,
+        conversation=conversation,
+        kind=operation,
+        source_generations={str(item.pk): str(item.generation) for item in scope},
         deadline=timezone.now()
         + timedelta(seconds=settings.AI_REQUEST_TIMEOUT_SECONDS + 30),
     )
+    answer.documents.set(scope)
     return answer, False
+
+
+@transaction.atomic
+def fail_answer(answer_id, code):
+    owner_id = DocumentAnswer.objects.filter(pk=answer_id).values_list('owner_id', flat=True).first()
+    if not owner_id:
+        return
+    user = get_user_model().objects.select_for_update().get(pk=owner_id)
+    run = DocumentAnswer.objects.select_for_update().filter(pk=answer_id, state='running').first()
+    if run:
+        run.state, run.error_code = 'failed', code
+        run.save(update_fields=['state', 'error_code', 'updated_at'])
+        refund(user, 'document_qa', run.request_id)

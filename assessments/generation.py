@@ -38,6 +38,11 @@ def generate_quiz(user, data):
                 old.save()
                 refund(user, "quiz_generate", old.request_id)
             return old
+        if Assessment.objects.filter(owner=user, request_id=data['request_id']).exists():
+            raise Conflict('Request key already used for assessment creation.')
+        doc = None
+        doc_generation = None
+        source_scope = None
         topic = None
         subject = None
         topic_map = {}
@@ -49,18 +54,29 @@ def generate_quiz(user, data):
             )
             if subject and topic.subject_id != subject.pk:
                 raise ValidationError("Topic does not belong to the selected subject.")
+            if subject is None:
+                subject = topic.subject
         if data.get("document_id"):
             from documents.models import Chunk
             from documents.services import owned, scan_cleared
 
             doc = owned(user, data["document_id"])
+            doc_generation = doc.generation
+            if doc.subject_id:
+                if subject and subject.pk != doc.subject_id:
+                    raise ValidationError('Document does not belong to the selected subject.')
+                subject = doc.subject
+            if topic and doc.topic_id and topic.pk != doc.topic_id:
+                raise ValidationError('Document does not belong to the selected topic.')
+            if topic is None and doc.topic_id:
+                topic = doc.topic
             if doc.state != "completed" or not scan_cleared(doc):
                 raise Conflict("Document is not ready.")
-            context = "\n".join(
-                Chunk.objects.filter(document=doc, generation=doc.generation)
-                .order_by("position")
-                .values_list("text", flat=True)[: settings.RAG_SOURCE_LIMIT]
-            )
+            selected_chunks = list(Chunk.objects.filter(document=doc, generation=doc.generation).order_by('position')[:settings.RAG_SOURCE_LIMIT])
+            context = '\n'.join(chunk.text for chunk in selected_chunks)
+            source_scope = {'kind': 'document', 'document_id': str(doc.pk), 'generation': str(doc.generation),
+                'pages_included': sorted({chunk.page for chunk in selected_chunks}), 'total_pages': doc.page_count,
+                'truncated': doc.chunks.filter(generation=doc.generation).count() > len(selected_chunks)}
         elif topic:
             context = "\n".join(
                 item.active_version.explanation
@@ -98,7 +114,7 @@ def generate_quiz(user, data):
             >= settings.AI_MAX_CONCURRENT_CHATS
         ):
             raise Conflict("Too many quiz generations in progress.")
-        consume(user, "quiz_generate", data["request_id"])
+        consume(user, "quiz_generate", data["request_id"], subject=subject)
         job = QuizGeneration.objects.create(
             owner=user,
             request_id=data["request_id"],
@@ -129,8 +145,24 @@ def generate_quiz(user, data):
             raise ValidationError(
                 "Generated difficulty differs from requested difficulty."
             )
+        for question in questions:
+            if subject:
+                question['subject_id'] = str(subject.pk)
+            if source_scope:
+                question['source_scope'] = source_scope
         with transaction.atomic():
-            get_user_model().objects.select_for_update().get(pk=user.pk)
+            active_user = get_user_model().objects.select_for_update().get(pk=user.pk)
+            if not active_user.is_active or active_user.status != 'active':
+                raise Conflict('Account access changed during generation.')
+            if doc:
+                from documents.models import Document
+                current_doc = Document.objects.select_for_update().filter(pk=doc.pk, owner=user).first()
+                if not current_doc or current_doc.generation != doc_generation or current_doc.state != 'completed' or not scan_cleared(current_doc):
+                    raise Conflict('Document changed during generation. Use a new request ID.')
+            if subject and not Subject.objects.filter(pk=subject.pk, is_active=True).exists():
+                raise Conflict('Subject became unavailable during generation.')
+            if topic and topic.pk not in visible_topic_ids():
+                raise Conflict('Topic became unavailable during generation.')
             locked = QuizGeneration.objects.select_for_update().get(pk=job.pk)
             if locked.state != "running" or locked.deadline < timezone.now():
                 raise Conflict("Generation has expired.")
@@ -149,8 +181,22 @@ def generate_quiz(user, data):
             locked.save()
             return locked
     except Exception:
-        QuizGeneration.objects.filter(pk=job.pk, state="running").update(
-            state="failed", error_code="quiz_generation_failed"
-        )
-        refund(user, "quiz_generate", job.request_id)
+        with transaction.atomic():
+            get_user_model().objects.select_for_update().get(pk=user.pk)
+            locked = QuizGeneration.objects.select_for_update().get(pk=job.pk)
+            if locked.state == 'running':
+                locked.state, locked.error_code = 'failed', 'quiz_generation_failed'
+                locked.save(update_fields=['state', 'error_code', 'updated_at'])
+                refund(user, 'quiz_generate', job.request_id)
         raise
+
+
+@transaction.atomic
+def expire_generation(pk):
+    owner_id = QuizGeneration.objects.values_list('owner_id', flat=True).get(pk=pk)
+    user = get_user_model().objects.select_for_update().get(pk=owner_id)
+    job = QuizGeneration.objects.select_for_update().get(pk=pk)
+    if job.state == 'running' and job.deadline <= timezone.now():
+        job.state, job.error_code = 'failed', 'generation_expired'
+        job.save(update_fields=['state', 'error_code', 'updated_at'])
+        refund(user, 'quiz_generate', job.request_id)

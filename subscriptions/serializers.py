@@ -13,6 +13,23 @@ class PlanSerializer(serializers.ModelSerializer):
         return validate_entitlements(value)
 
     def validate(self, attrs):
+        subject = attrs.get("subject", getattr(self.instance, "subject", None))
+        if subject is None:
+            raise serializers.ValidationError(
+                {"subject": "Every plan must belong to a learning domain."}
+            )
+        if not subject.is_active:
+            raise serializers.ValidationError(
+                {"subject": "Plans can only be assigned to active domains."}
+            )
+        if (
+            self.instance
+            and self.instance.subject_id
+            and self.instance.subject_id != subject.pk
+        ):
+            raise serializers.ValidationError(
+                {"subject": "A plan's domain cannot change after it is created."}
+            )
         price = attrs.get("price", getattr(self.instance, "price", None))
         currency = attrs.get("currency", getattr(self.instance, "currency", ""))
         if price is not None and (
@@ -27,6 +44,7 @@ class PlanSerializer(serializers.ModelSerializer):
 
 
 class SubscriptionSerializer(serializers.ModelSerializer):
+    subject = serializers.UUIDField(source='subject_id', read_only=True, allow_null=True)
     class Meta:
         model = Subscription
         fields = "__all__"

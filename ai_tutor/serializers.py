@@ -1,3 +1,4 @@
+from django.conf import settings
 from rest_framework import serializers
 
 from .models import AnswerFeedback, ChatRun, Conversation, Message, MessageSource
@@ -10,17 +11,27 @@ class ChatSerializer(serializers.Serializer):
     message = serializers.CharField(max_length=12000)
     conversation_id = serializers.UUIDField(required=False, allow_null=True)
     mode = serializers.ChoiceField(choices=["tutor", "knowledge"], default="tutor")
+    subject_id = serializers.UUIDField(required=False, allow_null=True)
     topic_id = serializers.UUIDField(required=False, allow_null=True)
     level = serializers.ChoiceField(
         choices=["beginner", "intermediate", "advanced"], required=False
     )
     language = serializers.ChoiceField(choices=["en", "hi", "hinglish"], required=False)
     stream = serializers.BooleanField(default=False)
+    answer_style = serializers.ChoiceField(choices=['simple', 'detailed', 'step_by_step', 'hint', 'exam'], default='detailed')
+    content_id = serializers.UUIDField(required=False, allow_null=True)
+    image_id = serializers.UUIDField(required=False, allow_null=True)
 
     def validate(self, attrs):
-        if attrs["mode"] == "knowledge" and not attrs.get("topic_id"):
+        if attrs["mode"] == "knowledge" and not (attrs.get("topic_id") or attrs.get('content_id')):
             raise serializers.ValidationError(
                 {"topic_id": "Select a topic for knowledge Q&A."}
+            )
+        if settings.SUBSCRIPTIONS_ENFORCED and not (
+            attrs.get("subject_id") or attrs.get("topic_id") or attrs.get('content_id') or attrs.get('conversation_id')
+        ):
+            raise serializers.ValidationError(
+                {"subject_id": "Select a learning domain before starting a chat."}
             )
         return attrs
 
@@ -33,6 +44,7 @@ class CitationSerializer(serializers.ModelSerializer):
 
 class MessageSerializer(serializers.ModelSerializer):
     sources = CitationSerializer(many=True, read_only=True)
+    images = serializers.PrimaryKeyRelatedField(many=True, read_only=True)
 
     class Meta:
         model = Message
@@ -44,6 +56,7 @@ class MessageSerializer(serializers.ModelSerializer):
             "status",
             "answer_kind",
             "sources",
+            'images',
             "created_at",
         ]
 
@@ -51,8 +64,8 @@ class MessageSerializer(serializers.ModelSerializer):
 class ConversationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Conversation
-        fields = ["id", "title", "saved", "created_at", "updated_at"]
-        read_only_fields = ["id", "created_at", "updated_at"]
+        fields = ["id", "subject", "title", "saved", "created_at", "updated_at"]
+        read_only_fields = ["id", 'subject', "created_at", "updated_at"]
 
 
 class RunSerializer(serializers.ModelSerializer):

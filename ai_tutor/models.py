@@ -8,6 +8,13 @@ class Conversation(TimestampedModel):
     owner = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="conversations"
     )
+    subject = models.ForeignKey(
+        "knowledge.Subject",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="conversations",
+    )
     title = models.CharField(max_length=160)
     saved = models.BooleanField(default=False)
 
@@ -17,6 +24,7 @@ class Conversation(TimestampedModel):
 
 
 class Message(TimestampedModel):
+    images = models.ManyToManyField('TutorImage', blank=True, related_name='messages')
     conversation = models.ForeignKey(
         Conversation, on_delete=models.CASCADE, related_name="messages"
     )
@@ -45,6 +53,31 @@ class Message(TimestampedModel):
                 name="valid_message_status",
             ),
         ]
+
+
+class TutorImage(TimestampedModel):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    storage_key = models.CharField(max_length=500)
+    size = models.PositiveIntegerField()
+
+
+class VoiceRequest(TimestampedModel):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    request_id = models.UUIDField()
+    kind = models.CharField(max_length=16, choices=[('transcription', 'Transcription'), ('speech', 'Speech')])
+    state = models.CharField(max_length=12, default='running')
+    input_hash = models.CharField(max_length=64)
+    text = models.TextField(blank=True)
+    storage_key = models.CharField(max_length=500, blank=True)
+    error_code = models.CharField(max_length=40, blank=True)
+    deadline = models.DateTimeField()
+    usage_window = models.ForeignKey('usage.UsageWindow', null=True, on_delete=models.SET_NULL)
+    attempt = models.OneToOneField('usage.UsageAttempt', null=True, on_delete=models.SET_NULL)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['owner', 'request_id'], name='unique_voice_request'),
+                       models.CheckConstraint(condition=models.Q(state__in=['running', 'completed', 'failed'], kind__in=['transcription', 'speech']), name='valid_voice_state')]
+        indexes = [models.Index(fields=['state', 'deadline'])]
 
 
 class ChatRun(TimestampedModel):

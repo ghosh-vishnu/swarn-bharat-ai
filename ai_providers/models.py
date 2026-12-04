@@ -5,11 +5,16 @@ from common.models import TimestampedModel
 
 
 class Task(models.TextChoices):
+    COMMUNICATION = 'communication', 'Communication coaching'
     TUTOR = "tutor", "AI tutor"
     KNOWLEDGE = "knowledge", "Knowledge Q&A"
     DOCUMENT = "document", "Document Q&A"
     QUIZ = "quiz", "Quiz generation"
     RECOMMENDATION = "recommendation", "Learning recommendations"
+    PROFILE = "profile", "Academic profile analysis"
+    NOTES = "notes", "Notes and summaries"
+    ASSIGNMENT = "assignment", "Assignment assistance"
+    PROJECT = "project", "Project guidance"
 
 
 class Provider(TimestampedModel):
@@ -30,6 +35,7 @@ class ModelConfig(TimestampedModel):
     model_id = models.CharField(max_length=150)
     is_active = models.BooleanField(default=True)
     supports_streaming = models.BooleanField(default=True)
+    supports_vision = models.BooleanField(default=False)
     parameters = models.JSONField(default=dict)
     timeout_seconds = models.PositiveIntegerField(
         default=30, validators=[MinValueValidator(1), MaxValueValidator(120)]

@@ -90,6 +90,7 @@ def process_document(self, job_id):
         job.save()
         doc.state = "processing"
         doc.save(update_fields=["state", "updated_at"])
+    scan_status = 'failed'
     try:
         with private_storage().open(doc.storage_key, "rb") as file:
             data = file.read(settings.DOCUMENT_MAX_BYTES + 1)
@@ -103,6 +104,7 @@ def process_document(self, job_id):
             [c["text"] for c in chunks], user=doc.owner, request_id=job.generation
         )
         with transaction.atomic():
+            active_owner = get_user_model().objects.select_for_update().get(pk=doc.owner_id)
             locked = (
                 Document.objects.select_for_update()
                 .filter(pk=doc.pk, generation=job.generation)
@@ -114,6 +116,8 @@ def process_document(self, job_id):
             active_job = ProcessingJob.objects.select_for_update().get(pk=job.pk)
             if active_job.attempts != job.attempts or active_job.state != "processing":
                 return
+            if not active_owner.is_active or active_owner.status != 'active':
+                raise ProcessingError('account_inactive')
             locked.chunks.all().delete()
             Chunk.objects.bulk_create(
                 [
@@ -169,7 +173,7 @@ def process_document(self, job_id):
             )
             if not retry_needed:
                 locked.scan_status = (
-                    "infected" if code == "malware_detected" else "failed"
+                    "infected" if code == "malware_detected" else scan_status
                 )
             active_job.lease_until = None
             locked.save()

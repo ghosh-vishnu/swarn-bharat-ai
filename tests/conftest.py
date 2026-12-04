@@ -47,7 +47,7 @@ def phase2(academy_users, settings, monkeypatch):
         output_cost_per_million="3",
         currency="USD",
     )
-    for task in ("tutor", "knowledge"):
+    for task in ("tutor", "knowledge", "document"):
         template = PromptTemplate.objects.create(task=task, name=task)
         version = PromptVersion.objects.create(
             template=template,

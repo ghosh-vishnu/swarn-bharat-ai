@@ -1,5 +1,6 @@
 from django.urls import path
 from . import views
+from reporting.intelligence_views import AnalysisView
 
 urlpatterns = [
     path('auth/register', views.RegisterView.as_view(), name='register'),
@@ -12,6 +13,10 @@ urlpatterns = [
     path('auth/password/reset', views.ResetPasswordView.as_view()),
     path('me', views.MeView.as_view()),
     path('me/preferences', views.PreferencesView.as_view()),
+    path('me/qualifications', views.QualificationListView.as_view()),
+    path('me/qualifications/<uuid:pk>', views.QualificationDetailView.as_view()),
+    path('me/profile-completeness', views.ProfileCompletenessView.as_view()),
+    path('me/profile-analysis', AnalysisView.as_view(kind='profile')),
     path('me/onboarding/complete', views.OnboardingView.as_view()),
     path('admin/students', views.StudentListView.as_view()),
     path('admin/students/<uuid:pk>', views.StudentDetailView.as_view()),

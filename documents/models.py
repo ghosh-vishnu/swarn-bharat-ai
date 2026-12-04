@@ -9,6 +9,8 @@ from common.models import TimestampedModel
 
 class Document(TimestampedModel):
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    subject = models.ForeignKey('knowledge.Subject', null=True, blank=True, on_delete=models.PROTECT)
+    topic = models.ForeignKey('knowledge.Topic', null=True, blank=True, on_delete=models.PROTECT)
     name = models.CharField(max_length=200)
     storage_key = models.CharField(max_length=500, editable=False)
     file_type = models.CharField(max_length=10)
@@ -93,6 +95,10 @@ class Chunk(TimestampedModel):
 
 
 class DocumentAnswer(TimestampedModel):
+    conversation = models.ForeignKey('DocumentConversation', null=True, blank=True, on_delete=models.CASCADE, related_name='answers')
+    documents = models.ManyToManyField(Document, related_name='scoped_answers', blank=True)
+    source_generations = models.JSONField(default=dict)
+    kind = models.CharField(max_length=10, default='ask', choices=[('ask', 'ask'), ('summary', 'summary'), ('compare', 'compare')])
     document = models.ForeignKey(
         Document, on_delete=models.CASCADE, related_name="answers"
     )
@@ -118,3 +124,12 @@ class DocumentAnswer(TimestampedModel):
                 fields=["owner", "request_id"], name="unique_document_answer"
             ),
         ]
+
+
+class DocumentConversation(TimestampedModel):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    title = models.CharField(max_length=200)
+    documents = models.ManyToManyField(Document, related_name='conversations')
+
+    class Meta:
+        ordering = ['-updated_at', '-id']

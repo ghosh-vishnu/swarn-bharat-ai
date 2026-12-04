@@ -2,7 +2,7 @@ from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from drf_spectacular.utils import extend_schema
-from rest_framework import viewsets
+from rest_framework import serializers, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
@@ -28,11 +28,20 @@ class PlanViewSet(viewsets.ReadOnlyModelViewSet):
         "name", "id"
     )
 
+    def get_queryset(self):
+        subject_id = self.request.query_params.get("subject")
+        if not subject_id:
+            return self.queryset.none()
+        subject_id = serializers.UUIDField().run_validation(subject_id)
+        return self.queryset.filter(
+            subject_id=subject_id, subject__is_active=True
+        ).select_related("subject")
+
 
 class PlanAdminViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAcademyAdmin]
     serializer_class = PlanSerializer
-    queryset = Plan.objects.all().order_by("name", "id")
+    queryset = Plan.objects.select_related("subject").all().order_by("name", "id")
 
     @transaction.atomic
     def perform_create(self, serializer):
@@ -41,7 +50,12 @@ class PlanAdminViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def perform_update(self, serializer):
+        was_unassigned = serializer.instance.subject_id is None
         plan = serializer.save()
+        if was_unassigned and plan.subject_id:
+            Subscription.objects.filter(plan=plan, subject__isnull=True).update(
+                subject_id=plan.subject_id
+            )
         audit(self.request.user, "plan.update", plan)
 
     @transaction.atomic
@@ -68,7 +82,13 @@ class SubscriptionViewSet(viewsets.ReadOnlyModelViewSet):
 
         s = PlanSelectionSerializer(data=request.data)
         s.is_valid(raise_exception=True)
-        plan = get_object_or_404(Plan, pk=s.validated_data["plan_id"], is_active=True)
+        plan = get_object_or_404(
+            Plan,
+            pk=s.validated_data["plan_id"],
+            is_active=True,
+            subject__is_active=True,
+            price__isnull=False,
+        )
         return Response(
             SubscriptionSerializer(request_subscription(request.user, plan)).data,
             status=201,
@@ -76,7 +96,10 @@ class SubscriptionViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=False, methods=["get"])
     def current(self, request):
-        return Response(quota_summary(request.user))
+        subject_id = request.query_params.get("subject")
+        if subject_id:
+            subject_id = serializers.UUIDField().run_validation(subject_id)
+        return Response(quota_summary(request.user, subject_id))
 
     @action(detail=True, methods=["post"])
     @transaction.atomic

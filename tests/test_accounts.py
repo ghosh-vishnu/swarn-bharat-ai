@@ -62,6 +62,46 @@ def test_register_and_duplicate_email(client):
     assert response.json()['success'] is True
 
 
+def test_registration_and_self_service_profile_include_academic_fields(client):
+    response = client.post('/api/v1/auth/register', {
+        'email': 'profile@example.com',
+        'full_name': 'Profile Student',
+        'password': PASSWORD,
+        'profile': {
+            'institution': 'North University',
+            'qualification': 'B.Tech',
+            'course': 'Computer Science',
+            'department': 'Engineering',
+            'semester': '5',
+            'academic_history': 'Diploma in computing, completed 2024.',
+            'career_interests': 'Machine learning; data engineering.',
+        },
+    }, format='json')
+    assert response.status_code == 201, response.data
+
+    login(client, email='profile@example.com')
+    profile = client.get('/api/v1/me').data['profile']
+    assert profile['institution'] == 'North University'
+    assert profile['department'] == 'Engineering'
+    assert profile['semester'] == '5'
+    assert profile['academic_history'] == 'Diploma in computing, completed 2024.'
+    assert profile['career_interests'] == 'Machine learning; data engineering.'
+
+    updated = client.patch('/api/v1/me/preferences', {
+        'institution': 'Central University',
+        'semester': '6',
+        'career_interests': 'Applied AI',
+    }, format='json')
+    assert updated.status_code == 200, updated.data
+    assert updated.data['institution'] == 'Central University'
+    assert updated.data['semester'] == '6'
+    assert updated.data['career_interests'] == 'Applied AI'
+    too_long = client.patch('/api/v1/me/preferences', {
+        'academic_history': 'x' * 4001,
+    }, format='json')
+    assert too_long.status_code == 400
+
+
 def test_weak_password_and_mobile_validation(client):
     payload = {'email': 'new@example.com', 'full_name': 'New', 'password': '123'}
     assert client.post('/api/v1/auth/register', payload).status_code == 400
@@ -74,7 +114,9 @@ def test_weak_password_and_mobile_validation(client):
 def test_login_refresh_logout_and_isolation(client, student):
     assert client.get('/api/v1/me').status_code == 401
     tokens = login(client, email='STUDENT@EXAMPLE.COM')
-    assert client.get('/api/v1/me').data['email'] == student.email
+    me = client.get('/api/v1/me').data
+    assert me['email'] == student.email
+    assert me['is_admin'] is False
     refreshed = client.post('/api/v1/auth/refresh', {'refresh': tokens['refresh']})
     assert refreshed.status_code == 200
     assert client.post('/api/v1/auth/refresh', {'refresh': tokens['refresh']}).status_code == 401
@@ -84,6 +126,12 @@ def test_login_refresh_logout_and_isolation(client, student):
     assert client.post('/api/v1/auth/logout', {'refresh': other_tokens['refresh']}).status_code == 400
     assert client.post('/api/v1/auth/logout', {'refresh': refreshed.data['refresh']}).status_code == 200
     assert client.post('/api/v1/auth/refresh', {'refresh': refreshed.data['refresh']}).status_code == 401
+
+
+def test_me_identifies_admin_group(client, student):
+    student.groups.add(Group.objects.get_or_create(name='admin')[0])
+    login(client)
+    assert client.get('/api/v1/me').data['is_admin'] is True
 
 
 def test_onboarding(client, student):
@@ -226,19 +274,42 @@ def test_admin_student_crud_uses_soft_deactivation(client):
         'full_name': 'Managed Student',
         'password': 'Managed-strong-study-password-26!',
         'mobile': '+919876543210',
+        'profile': {
+            'institution': 'North University',
+            'department': 'Engineering',
+            'course': 'Computer Science',
+            'semester': '3',
+        },
     }, format='json')
     assert created.status_code == 201, created.data
     student_id = created.data['id']
     assert created.data['email'] == 'managed@example.com'
     assert 'password' not in created.data
+    managed_profile = User.objects.get(pk=student_id).profile
+    assert managed_profile.institution == 'North University'
+    assert managed_profile.semester == '3'
+
+    detail = admin_client.get(f'/api/v1/admin/students/{student_id}')
+    assert detail.status_code == 200
+    assert detail.data['profile']['institution'] == 'North University'
+    assert 'password' not in detail.data and 'token_version' not in detail.data
+    assert client.get(f'/api/v1/admin/students/{student_id}').status_code == 403
 
     updated = admin_client.patch(f'/api/v1/admin/students/{student_id}', {
         'full_name': 'Updated Student',
         'mobile': '+919876543211',
+        'profile': {
+            'institution': 'Central University',
+            'semester': '4',
+            'career_interests': 'Robotics',
+        },
     }, format='json')
     assert updated.status_code == 200, updated.data
     assert updated.data['full_name'] == 'Updated Student'
     assert updated.data['mobile'] == '+919876543211'
+    assert updated.data['profile']['institution'] == 'Central University'
+    assert updated.data['profile']['semester'] == '4'
+    assert updated.data['profile']['career_interests'] == 'Robotics'
 
     deactivated = admin_client.delete(f'/api/v1/admin/students/{student_id}')
     assert deactivated.status_code == 200
@@ -251,6 +322,61 @@ def test_admin_student_crud_uses_soft_deactivation(client):
     assert restored.status_code == 200
     managed.refresh_from_db()
     assert managed.status == User.Status.ACTIVE and managed.is_active
+
+
+@pytest.mark.parametrize('privilege', ['admin', 'content_reviewer', 'staff', 'superuser'])
+def test_student_admin_endpoints_exclude_privileged_accounts(client, student, privilege):
+    admin = register_student({'email': 'admin@example.com', 'full_name': 'Admin', 'password': PASSWORD})
+    admin.groups.add(Group.objects.get_or_create(name='admin')[0])
+    if privilege in ('staff', 'superuser'):
+        setattr(student, 'is_' + privilege, True)
+        student.save()
+    else:
+        student.groups.add(Group.objects.get_or_create(name=privilege)[0])
+    login(client, admin.email)
+    listing = client.get('/api/v1/admin/students')
+    assert listing.status_code == 200
+    assert str(student.pk) not in {str(row['id']) for row in listing.data['results']}
+    url = f'/api/v1/admin/students/{student.pk}'
+    assert client.get(url).status_code == 404
+    assert client.patch(url, {'full_name': 'Changed'}).status_code == 404
+    assert client.delete(url).status_code == 404
+    assert client.patch(url + '/status', {'status': 'suspended'}).status_code == 404
+    student.refresh_from_db()
+    assert student.full_name == 'Student' and student.status == User.Status.ACTIVE
+
+
+def test_admin_nested_updates_are_atomic_and_delete_revokes_sessions(client, student):
+    admin = register_student({'email': 'admin@example.com', 'full_name': 'Admin', 'password': PASSWORD,
+                              'mobile': '+919876543210'})
+    admin.groups.add(Group.objects.get_or_create(name='admin')[0])
+    login(client, admin.email)
+    student_client = APIClient()
+    tokens = login(student_client)
+    url = f'/api/v1/admin/students/{student.pk}'
+    for changes in (
+        {'full_name': 'Changed', 'profile': {'institution': 'x' * 201}},
+        {'mobile': admin.mobile, 'profile': {'institution': 'Should not persist'}},
+    ):
+        response = client.patch(url, changes, format='json')
+        assert response.status_code == 400, response.data
+        student.refresh_from_db()
+        assert student.full_name == 'Student' and student.mobile is None
+        assert student.profile.institution == ''
+    assert client.delete(url).status_code == 200
+    assert student_client.get('/api/v1/me').status_code == 401
+    assert student_client.post('/api/v1/auth/refresh', {'refresh': tokens['refresh']}).status_code == 401
+    assert client.get(url).data['status'] == 'inactive'
+    assert client.patch(url + '/status', {'status': 'active'}).status_code == 200
+    assert student_client.get('/api/v1/me').status_code == 401
+    login(student_client)
+
+
+def test_student_detail_requires_authentication_and_unknown_student_is_404(client, student):
+    assert client.get(f'/api/v1/admin/students/{student.pk}').status_code == 401
+    student.groups.add(Group.objects.get_or_create(name='admin')[0])
+    login(client)
+    assert client.get('/api/v1/admin/students/00000000-0000-0000-0000-000000000000').status_code == 404
 
 
 def test_sms_adapter_and_missing_configuration(client, student, settings):
@@ -295,10 +421,14 @@ def test_openapi_matches_transport_and_auth(client):
     assert me['security'] == [{'jwtAuth': []}]
     properties = me['responses']['200']['content']['application/json']['schema']['properties']
     assert set(properties) == {'success', 'data', 'errors'}
+    detail = schema['paths']['/api/v1/admin/students/{id}']['get']
+    assert detail['security'] == [{'jwtAuth': []}]
+    assert schema['components']['schemas']['User']['properties']['is_admin']['type'] == 'boolean'
 
 
 def test_role_bootstrap_and_admin_password_hashing():
     from django.core.management import call_command
+
     from accounts.admin import AcademyUserCreationForm
     call_command('bootstrap_roles')
     call_command('bootstrap_roles')
@@ -352,8 +482,9 @@ def test_blank_mobile_update_and_duplicate_contact(client, student):
 
 
 def test_reviewer_cannot_manage_student_accounts(client, student):
-    from common.permissions import IsContentReviewer
     from django.test import RequestFactory
+
+    from common.permissions import IsContentReviewer
     student.groups.add(Group.objects.create(name='content_reviewer'))
     login(client)
     assert client.get('/api/v1/admin/students').status_code == 403
@@ -410,9 +541,10 @@ def test_local_delivery_backends(client, student, settings, capsys):
 
 
 def test_staff_admin_cannot_elevate_privileges(student):
-    from accounts.admin import AcademyUserAdmin
     from django.contrib.admin.sites import AdminSite
     from django.test import RequestFactory
+
+    from accounts.admin import AcademyUserAdmin
     admin = register_student({'email': 'staff@example.com', 'full_name': 'Staff', 'password': PASSWORD})
     admin.is_staff = True
     admin.save()

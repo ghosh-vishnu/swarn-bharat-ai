@@ -5,6 +5,13 @@ from common.models import TimestampedModel
 
 
 class Plan(TimestampedModel):
+    subject = models.ForeignKey(
+        "knowledge.Subject",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="subscription_plans",
+    )
     name = models.CharField(max_length=100)
     code = models.SlugField(unique=True)
     is_active = models.BooleanField(default=True)
@@ -28,6 +35,13 @@ class Plan(TimestampedModel):
 class Subscription(TimestampedModel):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     plan = models.ForeignKey(Plan, on_delete=models.PROTECT)
+    subject = models.ForeignKey(
+        "knowledge.Subject",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="subscriptions",
+    )
     status = models.CharField(
         max_length=20,
         choices=[
@@ -48,9 +62,14 @@ class Subscription(TimestampedModel):
                 name="subscription_valid_period",
             ),
             models.UniqueConstraint(
+                fields=["user", "subject"],
+                condition=models.Q(status="active", subject__isnull=False),
+                name="one_active_subscription_per_subject",
+            ),
+            models.UniqueConstraint(
                 fields=["user"],
-                condition=models.Q(status="active"),
-                name="one_active_subscription",
+                condition=models.Q(status="active", subject__isnull=True),
+                name="one_active_legacy_subscription",
             ),
         ]
         indexes = [models.Index(fields=["user", "status", "ends_at"])]
@@ -59,6 +78,13 @@ class Subscription(TimestampedModel):
 class CreditTransaction(TimestampedModel):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     subscription = models.ForeignKey(Subscription, null=True, on_delete=models.PROTECT)
+    subject = models.ForeignKey(
+        "knowledge.Subject",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="credit_transactions",
+    )
     feature = models.CharField(max_length=40)
     request_id = models.UUIDField()
     units = models.IntegerField()

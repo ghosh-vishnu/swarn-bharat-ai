@@ -12,7 +12,7 @@ pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture
-def document_setup(settings, tmp_path, monkeypatch):
+def document_setup(settings, tmp_path, monkeypatch, phase2):
     settings.STORAGES = {
         "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
         "documents": {

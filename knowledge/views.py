@@ -1,15 +1,26 @@
+from django.db import transaction
+from django.shortcuts import get_object_or_404
+from drf_spectacular.utils import extend_schema
 from rest_framework import generics, serializers, viewsets
+from rest_framework.decorators import action
 from rest_framework.filters import SearchFilter
+from rest_framework.response import Response
 
 from common.permissions import IsContentReviewer
 from common.views import RevisionViewSet, uuid_filter
 
 from . import serializers as s
+from .catalog import (
+    ComparisonQuerySerializer,
+    ComparisonResponseSerializer,
+    RecommendationsResponseSerializer,
+)
 from .models import (
     ContentVersion,
     LearningContent,
     Subject,
     Topic,
+    TopicRelation,
     published_contents,
     visible_topic_ids,
 )
@@ -24,7 +35,8 @@ class SubjectListView(generics.ListAPIView):
 
 
 class TopicViewSet(viewsets.ReadOnlyModelViewSet):
-    serializer_class = s.TopicSerializer
+    queryset = Topic.objects.none()
+    serializer_class = s.PublicTopicSerializer
     filter_backends = [SearchFilter]
     search_fields = ["name", "description"]
 
@@ -42,6 +54,12 @@ class TopicViewSet(viewsets.ReadOnlyModelViewSet):
             self.request.query_params,
             {"subject": "subject_id", "parent": "parent_id"},
         )
+
+    @extend_schema(responses=RecommendationsResponseSerializer)
+    @action(detail=True, methods=['get'])
+    def recommendations(self, request, pk=None):
+        from .catalog import topic_recommendations
+        return Response(topic_recommendations(self.get_object(), request.user))
 
 
 class PublishedContentViewSet(viewsets.ReadOnlyModelViewSet):
@@ -139,3 +157,35 @@ class ContentVersionViewSet(RevisionViewSet):
         return uuid_filter(
             super().get_queryset(), self.request.query_params, {"content": "content_id"}
         )
+
+    @extend_schema(parameters=[ComparisonQuerySerializer], responses=ComparisonResponseSerializer)
+    @action(detail=True, methods=['get'])
+    def compare(self, request, pk=None):
+        from .catalog import compare_versions
+        against_id = serializers.UUIDField().run_validation(request.query_params.get('against'))
+        return Response(compare_versions(self.get_object(), get_object_or_404(self.get_queryset(), pk=against_id)))
+
+
+class TopicRelationViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsContentReviewer]
+    serializer_class = s.TopicRelationSerializer
+    queryset = TopicRelation.objects.select_related('source', 'target')
+    http_method_names = ['get', 'post', 'patch', 'delete', 'head', 'options']
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        from reporting.services import audit
+        row = serializer.save()
+        audit(self.request.user, 'topic_relation.create', row)
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        from reporting.services import audit
+        row = serializer.save()
+        audit(self.request.user, 'topic_relation.update', row)
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        from reporting.services import audit
+        audit(self.request.user, 'topic_relation.delete', instance)
+        instance.delete()

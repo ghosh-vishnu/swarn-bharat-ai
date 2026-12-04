@@ -27,7 +27,7 @@ def validate_question(value):
     }
     if not isinstance(value, dict) or required - set(value):
         raise ValidationError("Question fields are incomplete.")
-    if value["kind"] not in {"mcq", "short", "descriptive", "technical"} or value[
+    if value["kind"] not in {"mcq", "short", "descriptive", "numerical", "technical"} or value[
         "difficulty"
     ] not in {"beginner", "intermediate", "advanced"}:
         raise ValidationError("Invalid question type/difficulty.")
@@ -69,6 +69,7 @@ def validate_question(value):
         options
         or not isinstance(value["correct_answer"], str)
         or not value["correct_answer"].strip()
+        or len(value['correct_answer']) > 12000
     ):
         raise ValidationError("Non-MCQ questions need a text answer and no options.")
     return value
@@ -104,7 +105,16 @@ def public_questions(questions):
 
 @transaction.atomic
 def review_question(actor, question_id, decision, note=""):
+    if decision not in {'submit', 'publish', 'reject'}:
+        raise ValidationError('Invalid review decision.')
     q = get_object_or_404(Question.objects.select_for_update(), pk=question_id)
+    if decision in {'submit', 'publish'}:
+        from .serializers import validate_sources
+        if q.topic_id not in visible_topic_ids():
+            raise ValidationError('Question topic or its subject is inactive.')
+        validate_sources(q.sources)
+        validate_question({key: getattr(q, key) for key in [
+            'text', 'kind', 'difficulty', 'options', 'correct_answer', 'explanation', 'marks']})
     if decision == "submit":
         if q.status not in {"draft", "rejected"}:
             raise Conflict("Only drafts/rejected questions can be submitted.")
@@ -153,7 +163,10 @@ def start(user, assessment_id, request_id):
         raise ValidationError("Assessment is unavailable.")
     if not a.questions or any(q["kind"] != "mcq" for q in a.questions):
         raise ValidationError("Timed assessment requires objective questions.")
-    consume(user, "assessment", request_id)
+    subject_ids = {q.get("subject_id") for q in a.questions if q.get("subject_id")}
+    if len(subject_ids) > 1:
+        raise ValidationError("An assessment cannot span multiple learning domains.")
+    consume(user, "assessment", request_id, subject=next(iter(subject_ids), None))
     return Attempt.objects.create(
         owner=user,
         assessment=a,
@@ -162,6 +175,41 @@ def start(user, assessment_id, request_id):
         questions=a.questions,
         negative_marks=a.negative_marks,
     )
+
+
+@transaction.atomic
+def create_assessment(user, data, *, allow_publish=False):
+    import hashlib
+    import json
+    get_user_model().objects.select_for_update().get(pk=user.pk)
+    data = data.copy()
+    request_id = data.pop('request_id', None)
+    fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
+    if data.get('published') and not allow_publish:
+        from rest_framework.exceptions import PermissionDenied
+        raise PermissionDenied('Only academy administrators can publish assessments.')
+    if request_id:
+        from .models import QuizGeneration
+        old = Assessment.objects.filter(owner=user, request_id=request_id).first()
+        if old:
+            if old.generated or old.generation_hash != fingerprint:
+                raise Conflict('Request key belongs to different assessment settings.')
+            return old
+        if QuizGeneration.objects.filter(owner=user, request_id=request_id).exists():
+            raise Conflict('Request key already used for AI generation.')
+    ids = data.pop('question_ids')
+    selected = {question.pk: question for question in visible_questions().filter(pk__in=ids)}
+    if len(selected) != len(ids) or any(question.kind != 'mcq' for question in selected.values()):
+        raise ValidationError('Select only published objective questions.')
+    if len({question.topic.subject_id for question in selected.values()}) != 1:
+        raise ValidationError('An assessment must belong to one subject.')
+    if data['negative_marks'] > min(question.marks for question in selected.values()):
+        raise ValidationError('Negative marks cannot exceed the smallest question mark.')
+    assessment = Assessment.objects.create(owner=user, request_id=request_id, generation_hash=fingerprint,
+        questions=[snapshot(selected[key]) for key in ids], **data)
+    from reporting.services import audit
+    audit(user, 'assessment.create', assessment)
+    return assessment
 
 
 def _submit(attempt):
@@ -195,9 +243,41 @@ def _submit(attempt):
         "unanswered": unanswered,
         "questions": details,
         "expired": timezone.now() >= attempt.deadline,
+        'percentage': str((score / total * 100).quantize(Decimal('0.01'))) if total else '0.00',
+        'subject_performance': subject_performance(details, attempt.negative_marks),
     }
     attempt.save(update_fields=["state", "submitted_at", "result", "updated_at"])
     return attempt
+
+
+def subject_performance(details, penalty):
+    grouped = {}
+    for question in details:
+        key = question.get('subject_id') or 'unclassified'
+        row = grouped.setdefault(key, {'subject_id': question.get('subject_id'), 'correct': 0,
+            'incorrect': 0, 'unanswered': 0, 'score': Decimal(0), 'total_marks': Decimal(0)})
+        row['total_marks'] += Decimal(question['marks'])
+        if question['correct'] is True:
+            row['correct'] += 1
+            row['score'] += Decimal(question['marks'])
+        elif question['correct'] is False:
+            row['incorrect'] += 1
+            row['score'] -= penalty
+        else:
+            row['unanswered'] += 1
+    return [{**row, 'score': str(row['score']), 'total_marks': str(row['total_marks'])} for row in grouped.values()]
+
+
+@transaction.atomic
+def autosave_batch(user, attempt_id, responses):
+    # Each save locks the same attempt; the outer transaction makes the batch atomic.
+    saved = []
+    for row in responses:
+        response = autosave(user, attempt_id, row['question_id'], row['answer'], row['marked_for_review'], row['revision'])
+        if response is None:
+            return None
+        saved.append(response)
+    return saved
 
 
 @transaction.atomic
@@ -263,7 +343,7 @@ def practice(user, question_id, answer, request_id):
         not isinstance(answer, str) or not answer.strip() or len(answer) > 12000
     ):
         raise ValidationError("A bounded text answer is required.")
-    consume(user, "assessment", request_id)
+    consume(user, "assessment", request_id, subject=q.topic.subject_id)
     return PracticeAnswer.objects.create(
         owner=user,
         question=q,

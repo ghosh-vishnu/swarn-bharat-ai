@@ -1,3 +1,4 @@
+import base64
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -66,7 +67,8 @@ class OpenAIAdapter(Adapter):
             stream = await client.responses.create(
                 model=self.model.model_id,
                 instructions=system,
-                input=messages,
+                input=[{'role': message['role'], 'content': ([{'type': 'input_text', 'text': message['content']}] +
+                    [{'type': 'input_image', 'image_url': value} for value in message['images']]) if message.get('images') else message['content']} for message in messages],
                 max_output_tokens=self.model.max_output_tokens,
                 stream=True,
                 store=False,
@@ -125,7 +127,8 @@ class AnthropicAdapter(Adapter):
             async with client.messages.stream(
                 model=self.model.model_id,
                 system=system,
-                messages=messages,
+                messages=[{'role': message['role'], 'content': ([{'type': 'text', 'text': message['content']}] +
+                    [{'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': value.split(',', 1)[1]}} for value in message['images']]) if message.get('images') else message['content']} for message in messages],
                 max_tokens=self.model.max_output_tokens,
                 **self.model.parameters,
             ) as stream:
@@ -184,7 +187,7 @@ class GeminiAdapter(Adapter):
             contents = [
                 types.Content(
                     role="model" if m["role"] == "assistant" else "user",
-                    parts=[types.Part.from_text(text=m["content"])],
+                    parts=[types.Part.from_text(text=m["content"])] + [types.Part.from_bytes(data=base64.b64decode(value.split(',', 1)[1]), mime_type='image/png') for value in m.get('images', [])],
                 )
                 for m in messages
             ]

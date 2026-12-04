@@ -2,6 +2,7 @@ import io
 import zipfile
 
 import requests
+from .runtime import tessdata_directory
 from django.conf import settings
 
 
@@ -67,7 +68,7 @@ def extract(data, extension):
                             language=settings.OCR_LANGUAGES,
                             dpi=150,
                             full=True,
-                            tessdata=settings.TESSDATA_PATH or None,
+                        tessdata=tessdata_directory() or None,
                         )
                         text = page.get_text(textpage=tp)
                     except Exception:

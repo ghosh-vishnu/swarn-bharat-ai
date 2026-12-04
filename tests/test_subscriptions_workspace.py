@@ -5,16 +5,25 @@ from datetime import timedelta
 import pytest
 from django.db import close_old_connections
 from django.utils import timezone
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.test import APIClient
 
+from knowledge.models import Subject
 from subscriptions.models import CreditTransaction, Plan, Subscription
-from subscriptions.services import activate, consume, quota_summary, refund
+from subscriptions.services import (
+    activate,
+    consume,
+    quota_summary,
+    refund,
+    request_subscription,
+)
 
 
 @pytest.fixture
 def plan(db):
+    subject = Subject.objects.create(name="AI", slug="ai")
     return Plan.objects.create(
+        subject=subject,
         name="Configured plan",
         code="configured",
         duration_days=30,
@@ -118,7 +127,9 @@ def test_workspace_ownership_and_validation(phase2):
 
 @pytest.mark.django_db
 def test_paid_plan_pending_and_reconciliation_idempotent(academy_users, settings):
+    subject = Subject.objects.create(name="Data science", slug="data-science")
     p = Plan.objects.create(
+        subject=subject,
         name="Paid",
         code="paid",
         duration_days=30,
@@ -170,3 +181,93 @@ def test_unpriced_plan_needs_explicit_promotional_grant(academy_users, plan):
         academy_users["admin"], academy_users["student"], plan, promotional=True
     )
     assert sub.status == "active" and sub.promotional
+
+
+@pytest.mark.django_db
+def test_domain_plans_have_independent_subscriptions_and_quotas(academy_users):
+    student = academy_users["student"]
+    ai = Subject.objects.create(
+        name="Artificial intelligence", slug="artificial-intelligence"
+    )
+    data = Subject.objects.create(name="Data science", slug="data-science")
+    ai_plan = Plan.objects.create(
+        subject=ai,
+        name="AI monthly",
+        code="ai-monthly",
+        duration_days=30,
+        price=0,
+        currency="INR",
+        entitlements={"ai_chat": 1},
+    )
+    data_plan = Plan.objects.create(
+        subject=data,
+        name="Data monthly",
+        code="data-monthly",
+        duration_days=30,
+        price=0,
+        currency="INR",
+        entitlements={"ai_chat": 1},
+    )
+
+    ai_sub = request_subscription(student, ai_plan)
+    data_sub = request_subscription(student, data_plan)
+
+    assert ai_sub.status == data_sub.status == "active"
+    assert ai_sub.subject_id == ai.pk and data_sub.subject_id == data.pk
+    consume(student, "ai_chat", uuid.uuid4(), subject=ai.pk)
+    consume(student, "ai_chat", uuid.uuid4(), subject=data.pk)
+    assert quota_summary(student, ai.pk)["remaining"]["ai_chat"] == 0
+    assert quota_summary(student, data.pk)["remaining"]["ai_chat"] == 0
+    assert quota_summary(student)["status"] == "select_domain"
+    with pytest.raises(ValidationError, match="Select a domain"):
+        consume(student, "ai_chat", uuid.uuid4())
+
+
+@pytest.mark.django_db
+def test_plan_catalog_and_purchase_are_domain_scoped(academy_users):
+    subject = Subject.objects.create(name="AI", slug="ai")
+    other = Subject.objects.create(name="Math", slug="math")
+    plan = Plan.objects.create(
+        subject=subject,
+        name="AI free",
+        code="ai-free",
+        duration_days=30,
+        price=0,
+        currency="INR",
+        entitlements={"ai_chat": 10},
+    )
+    user = academy_users["student"]
+    client = APIClient()
+    client.force_authenticate(user)
+
+    assert client.get("/api/v1/plans").data["results"] == []
+    listed = client.get(f"/api/v1/plans?subject={subject.pk}").data["results"]
+    assert [row["id"] for row in listed] == [str(plan.pk)]
+    assert client.get(f"/api/v1/plans?subject={other.pk}").data["results"] == []
+    purchase = client.post(
+        "/api/v1/subscriptions", {"plan_id": str(plan.pk)}, format="json"
+    )
+    assert purchase.status_code == 201
+    assert purchase.data["subject"] == str(subject.pk)
+    assert client.get(
+        f"/api/v1/subscriptions/current?subject={subject.pk}"
+    ).data["subscription_id"] == purchase.data["id"]
+
+
+@pytest.mark.django_db
+def test_admin_plan_requires_active_subject(academy_users):
+    client = APIClient()
+    client.force_authenticate(academy_users["admin"])
+    payload = {
+        "name": "Unscoped plan",
+        "code": "unscoped-plan",
+        "duration_days": 30,
+        "price": "10.00",
+        "currency": "INR",
+        "entitlements": {"ai_chat": 10},
+        "is_active": True,
+    }
+    assert client.post("/api/v1/admin/plans", payload, format="json").status_code == 400
+    inactive = Subject.objects.create(name="Archived", slug="archived", is_active=False)
+    payload["subject"] = str(inactive.pk)
+    assert client.post("/api/v1/admin/plans", payload, format="json").status_code == 400

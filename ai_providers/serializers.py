@@ -27,6 +27,7 @@ class ModelSerializer(serializers.ModelSerializer):
             "model_id",
             "is_active",
             "supports_streaming",
+            'supports_vision',
             "parameters",
             "timeout_seconds",
             "max_retries",

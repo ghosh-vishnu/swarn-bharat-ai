@@ -20,7 +20,7 @@ class Question(TimestampedModel):
     )
     kind = models.CharField(
         max_length=16,
-        choices=[(x, x) for x in ["mcq", "short", "descriptive", "technical"]],
+        choices=[(x, x) for x in ["mcq", "short", "descriptive", "numerical", "technical"]],
     )
     difficulty = models.CharField(
         max_length=16,

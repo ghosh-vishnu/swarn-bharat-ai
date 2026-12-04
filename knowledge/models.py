@@ -1,4 +1,5 @@
 from django.db import models
+from pgvector.django import VectorField
 from rest_framework.exceptions import ValidationError
 
 from common.models import TimestampedModel
@@ -32,6 +33,7 @@ class Topic(TimestampedModel):
         on_delete=models.PROTECT,
         related_name="subtopics",
     )
+    node_type = models.CharField(max_length=10, choices=[('chapter', 'Chapter'), ('topic', 'Topic')], default='topic')
     prerequisites = models.ManyToManyField(
         "self", symmetrical=False, blank=True, related_name="required_by"
     )
@@ -73,6 +75,8 @@ class ContentVersion(Revision):
     description = models.TextField(blank=True)
     explanation = models.TextField()
     code_examples = models.JSONField(default=list)
+    formulas = models.JSONField(default=list)
+    definitions = models.JSONField(default=list)
     tags = models.JSONField(default=list)
     sources = models.JSONField(default=list)
     ai_generated = models.BooleanField(default=False)
@@ -90,6 +94,29 @@ class ContentVersion(Revision):
             raise ValidationError(
                 "Verified content needs an explanation and licensed source references."
             )
+
+
+class TopicRelation(TimestampedModel):
+    source = models.ForeignKey(Topic, on_delete=models.CASCADE, related_name='outgoing_relations')
+    target = models.ForeignKey(Topic, on_delete=models.CASCADE, related_name='incoming_relations')
+    kind = models.CharField(max_length=16, choices=[('related', 'Related'), ('application', 'Application'), ('extends', 'Extends')])
+
+    class Meta:
+        ordering = ['source_id', 'kind', 'target_id']
+        constraints = [models.UniqueConstraint(fields=['source', 'target', 'kind'], name='unique_topic_relation'),
+                       models.CheckConstraint(condition=~models.Q(source=models.F('target')), name='topic_relation_not_self')]
+
+
+class AcademicEmbedding(TimestampedModel):
+    version = models.OneToOneField(ContentVersion, null=True, blank=True, on_delete=models.CASCADE, related_name='search_embedding')
+    question = models.OneToOneField('assessments.Question', null=True, blank=True, on_delete=models.CASCADE, related_name='search_embedding')
+    model_name = models.CharField(max_length=200)
+    dimensions = models.PositiveIntegerField()
+    input_hash = models.CharField(max_length=64)
+    embedding = VectorField()
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=(models.Q(version__isnull=False, question__isnull=True) | models.Q(version__isnull=True, question__isnull=False)), name='academic_embedding_one_source')]
 
 
 def visible_topic_ids():

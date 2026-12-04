@@ -70,6 +70,6 @@ class AcademyUserAdmin(UserAdmin):
 
 @admin.register(StudentProfile)
 class ProfileAdmin(admin.ModelAdmin):
-    list_display = ('user', 'qualification', 'preferred_language', 'onboarding_completed_at')
+    list_display = ('user', 'institution', 'department', 'course', 'semester', 'preferred_language', 'onboarding_completed_at')
     readonly_fields = ('onboarding_completed_at', 'created_at', 'updated_at')
     list_select_related = ('user',)
