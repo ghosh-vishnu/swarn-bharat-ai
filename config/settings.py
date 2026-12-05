@@ -38,6 +38,8 @@ INSTALLED_APPS = [
     'careers',
     'skills',
     'universities',
+    'challenges',
+    'operations',
     'portfolio',
     'communication',
     "reporting",
@@ -52,6 +54,7 @@ MIDDLEWARE = [
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "reporting.middleware.AdminAuditMiddleware",
+    "operations.security.SecurityEventMiddleware",
 ]
 ROOT_URLCONF = "config.urls"
 TEMPLATES = [
@@ -363,3 +366,44 @@ SPECTACULAR_SETTINGS['ENUM_NAME_OVERRIDES'].update({
     'FacultyFeedbackKindEnum': [('academic','Academic'), ('mentoring','Mentoring')],
     'InstitutionMemberRoleEnum': [('institution_admin','Institution administrator'), ('faculty','Faculty'), ('mentor','Mentor'), ('student','Student')],
 })
+
+SPECTACULAR_SETTINGS["ENUM_NAME_OVERRIDES"].update({
+    "CurriculumStatusEnum": [(s, s) for s in ["draft", "review", "approved", "rejected"]],
+    "InterventionStatusEnum": [(s, s) for s in ["open", "in_progress", "resolved", "cancelled"]],
+    "ChallengeStatusEnum": [(s, s) for s in ["draft", "published", "closed", "cancelled"]],
+    "ChallengeTransitionEnum": [(s, s) for s in ["published", "closed", "cancelled"]],
+})
+
+# Integration credentials remain local; no public API accepts secrets.
+CREDIT_WALLET_ENFORCED = env.bool("CREDIT_WALLET_ENFORCED", default=SUBSCRIPTIONS_ENFORCED)
+RAZORPAY_KEY_ID = env("RAZORPAY_KEY_ID", default="")
+RAZORPAY_KEY_SECRET = env("RAZORPAY_KEY_SECRET", default="")
+RAZORPAY_WEBHOOK_SECRET = env("RAZORPAY_WEBHOOK_SECRET", default="")
+BILLING_MERCHANT_NAME = env("BILLING_MERCHANT_NAME", default="Swarn Bharat AI Academy")
+EMAIL_CALLBACK_SECRET = env("EMAIL_CALLBACK_SECRET", default="")
+OPS_WEBHOOK_URL = env("OPS_WEBHOOK_URL", default="")
+OPS_WEBHOOK_SECRET = env("OPS_WEBHOOK_SECRET", default="")
+BACKUPS_ENABLED = env.bool("BACKUPS_ENABLED", default=False)
+BACKUP_ROOT = BASE_DIR / "private_backups"
+BACKUP_ENCRYPTION_KEY = env("BACKUP_ENCRYPTION_KEY", default="")
+PG_DUMP_BINARY = env("PG_DUMP_BINARY", default="pg_dump")
+PG_RESTORE_BINARY = env("PG_RESTORE_BINARY", default="pg_restore")
+
+CELERY_BEAT_SCHEDULE.update({
+    "dispatch-communications": {"task": "reporting.tasks.dispatch_communications", "schedule": 60.0},
+    "dispatch-evaluations": {"task": "ai_providers.tasks.dispatch_evaluations", "schedule": 30.0},
+    "monitor-operations": {"task": "operations.tasks.monitor_operations", "schedule": 60.0},
+    "encrypted-database-backup": {"task": "operations.tasks.schedule_database_backup", "schedule": 86400.0},
+})
+
+SPECTACULAR_SETTINGS["ENUM_NAME_OVERRIDES"].update({
+    "BackgroundJobStateEnum": [(s,s) for s in ["queued","running","completed","failed"]],
+    "EmailDeliveryStateEnum": [(s,s) for s in ["pending","sending","accepted","delivered","bounced","complained","failed","suppressed"]],
+    "AnnouncementStateEnum": [(s,s) for s in ["queued","published","revoked","failed"]],
+    "PurchaseStateEnum": [(s,s) for s in ["creating","ready","paid","failed","uncertain","review_required","refunded"]],
+    "PlanSegmentEnum": [("student","Student"),("professor","Professor")],
+    "AudienceSegmentEnum": [(s,s) for s in ["all","student","professor"]],
+    "BackupVerificationStateEnum": [(s,s) for s in ["not_verified","queued","running","verified","failed"]],
+})
+
+SPECTACULAR_SETTINGS["ENUM_NAME_OVERRIDES"]["OperationalAlertStateEnum"] = [(s,s) for s in ["pending","sending","sent","failed"]]

@@ -199,3 +199,155 @@ class FacultyFeedback(TimestampedModel):
                 fields=["author", "request_id"], name="unique_faculty_feedback_request"
             )
         ]
+
+
+class Curriculum(TimestampedModel):
+    program = models.ForeignKey(
+        Program, on_delete=models.PROTECT, related_name="curricula"
+    )
+    term = models.ForeignKey(Term, on_delete=models.PROTECT)
+    author = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    title = models.CharField(max_length=200)
+    version = models.PositiveIntegerField()
+    revision = models.PositiveIntegerField(default=1)
+    status = models.CharField(
+        max_length=12,
+        choices=[(s, s) for s in ["draft", "review", "approved", "rejected"]],
+        default="draft",
+    )
+
+    class Meta:
+        ordering = ["-created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["program", "term", "version"], name="unique_curriculum_version"
+            )
+        ]
+
+
+class CurriculumSkillMapping(TimestampedModel):
+    curriculum = models.ForeignKey(
+        Curriculum, on_delete=models.CASCADE, related_name="skill_mappings"
+    )
+    skill = models.ForeignKey("careers.IndustrySkill", on_delete=models.PROTECT)
+    subject = models.ForeignKey(
+        "knowledge.Subject", null=True, on_delete=models.PROTECT
+    )
+    topic = models.ForeignKey("knowledge.Topic", null=True, on_delete=models.PROTECT)
+    course = models.ForeignKey(
+        "student_tools.Course", null=True, on_delete=models.PROTECT
+    )
+    level = models.CharField(
+        max_length=16,
+        choices=[(s, s) for s in ["beginner", "intermediate", "advanced"]],
+    )
+    rationale = models.TextField()
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        subject__isnull=False, topic__isnull=True, course__isnull=True
+                    )
+                    | models.Q(
+                        subject__isnull=True, topic__isnull=False, course__isnull=True
+                    )
+                    | models.Q(
+                        subject__isnull=True, topic__isnull=True, course__isnull=False
+                    )
+                ),
+                name="curriculum_mapping_one_resource",
+            )
+        ]
+
+
+class CurriculumReview(TimestampedModel):
+    curriculum = models.ForeignKey(
+        Curriculum, on_delete=models.PROTECT, related_name="reviews"
+    )
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    request_id = models.UUIDField()
+    payload_hash = models.CharField(max_length=64)
+    revision = models.PositiveIntegerField()
+    decision = models.CharField(
+        max_length=12, choices=[(s, s) for s in ["submit", "approve", "reject"]]
+    )
+    reason = models.TextField()
+    snapshot = models.JSONField()
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["actor", "request_id"], name="unique_curriculum_review_request"
+            )
+        ]
+
+
+class Intervention(TimestampedModel):
+    cohort = models.ForeignKey(Cohort, on_delete=models.PROTECT)
+    student = models.ForeignKey(
+        InstitutionMembership, on_delete=models.PROTECT, related_name="interventions"
+    )
+    author = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    mentor = models.ForeignKey(
+        InstitutionMembership,
+        null=True,
+        on_delete=models.PROTECT,
+        related_name="mentored_interventions",
+    )
+    request_id = models.UUIDField()
+    payload_hash = models.CharField(max_length=64)
+    title = models.CharField(max_length=200)
+    concern = models.TextField()
+    action_plan = models.TextField()
+    follow_up_on = models.DateField()
+    status = models.CharField(
+        max_length=16,
+        choices=[(s, s) for s in ["open", "in_progress", "resolved", "cancelled"]],
+        default="open",
+    )
+    outcome = models.TextField(blank=True)
+    revision = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        ordering = ["follow_up_on", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["author", "request_id"], name="unique_intervention_request"
+            )
+        ]
+
+
+class InterventionEvent(TimestampedModel):
+    intervention = models.ForeignKey(
+        Intervention, on_delete=models.PROTECT, related_name="events"
+    )
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    request_id = models.UUIDField()
+    payload_hash = models.CharField(max_length=64)
+    kind = models.CharField(
+        max_length=12, choices=[(s, s) for s in ["update", "follow_up", "mentor"]]
+    )
+    details = models.JSONField()
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["actor", "request_id"], name="unique_intervention_event_request"
+            )
+        ]
+
+
+class InstitutionReport(TimestampedModel):
+    institution = models.ForeignKey(Institution, on_delete=models.PROTECT)
+    department = models.ForeignKey(Department, null=True, on_delete=models.PROTECT)
+    generated_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    scope_hash = models.CharField(max_length=64)
+    snapshot = models.JSONField()
+
+    class Meta:
+        ordering = ["-created_at", "id"]

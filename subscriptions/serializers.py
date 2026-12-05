@@ -5,6 +5,7 @@ from .services import validate_entitlements
 
 
 class PlanSerializer(serializers.ModelSerializer):
+    included_credits = serializers.IntegerField(min_value=0, max_value=10000000, required=False)
     class Meta:
         model = Plan
         fields = "__all__"

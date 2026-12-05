@@ -61,6 +61,8 @@ class IntelligenceReport(TimestampedModel):
 class Notification(TimestampedModel):
     class Kind(models.TextChoices):
         SYSTEM = "system", "System"
+        ANNOUNCEMENT = "announcement", "Announcement"
+        SUBSCRIPTION = "subscription", "Subscription reminder"
         CALENDAR = "calendar", "Calendar reminder"
         STUDY = "study", "Study task reminder"
         LEARNING = 'learning', 'Personalized learning reminder'
@@ -82,6 +84,7 @@ class Notification(TimestampedModel):
         "student_tools.StudyTask", null=True, blank=True, on_delete=models.CASCADE
     )
     source_updated_at = models.DateTimeField(null=True, blank=True)
+    announcement = models.ForeignKey("Announcement", null=True, blank=True, on_delete=models.PROTECT)
 
     class Meta:
         ordering = ["-created_at", "-id"]
@@ -94,6 +97,8 @@ class Notification(TimestampedModel):
             models.CheckConstraint(
                 condition=(
                     models.Q(kind="system", event__isnull=True, task__isnull=True)
+                    | models.Q(kind="announcement", event__isnull=True, task__isnull=True, announcement__isnull=False)
+                    | models.Q(kind="subscription", event__isnull=True, task__isnull=True)
                     | models.Q(kind='learning', event__isnull=True, task__isnull=True, expires_at__isnull=False)
                     | models.Q(
                         kind="calendar",
@@ -111,3 +116,47 @@ class Notification(TimestampedModel):
                 name="notification_valid_source",
             ),
         ]
+
+
+class NotificationPreference(TimestampedModel):
+    owner = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    revision = models.PositiveIntegerField(default=1)
+    in_app_calendar = models.BooleanField(default=True)
+    in_app_study = models.BooleanField(default=True)
+    in_app_learning = models.BooleanField(default=True)
+    in_app_subscription = models.BooleanField(default=True)
+    in_app_announcements = models.BooleanField(default=True)
+    email_reminders = models.BooleanField(default=False)
+    email_announcements = models.BooleanField(default=False)
+
+
+class Announcement(TimestampedModel):
+    author = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    institution = models.ForeignKey("universities.Institution", null=True, on_delete=models.PROTECT)
+    request_id = models.UUIDField(unique=True)
+    payload_hash = models.CharField(max_length=64)
+    segment = models.CharField(max_length=12, choices=[(s, s) for s in ["all", "student", "professor"]])
+    title = models.CharField(max_length=200)
+    body = models.TextField()
+    expires_at = models.DateTimeField()
+    state = models.CharField(max_length=12, choices=[(s, s) for s in ["queued", "published", "revoked", "failed"]], default="queued")
+    recipient_count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+
+
+class EmailDelivery(TimestampedModel):
+    notification = models.OneToOneField(Notification, on_delete=models.CASCADE, related_name="email_delivery")
+    state = models.CharField(max_length=12, choices=[(s, s) for s in ["pending", "sending", "accepted", "delivered", "bounced", "complained", "failed", "suppressed"]], default="pending")
+    attempts = models.PositiveSmallIntegerField(default=0)
+    lease_until = models.DateTimeField(null=True)
+    recipient = models.EmailField(blank=True)
+    error_code = models.CharField(max_length=40, blank=True)
+
+
+class EmailCallback(TimestampedModel):
+    event_id = models.UUIDField(unique=True)
+    payload_hash = models.CharField(max_length=64)
+    delivery = models.ForeignKey(EmailDelivery, on_delete=models.PROTECT)
+    status = models.CharField(max_length=12)

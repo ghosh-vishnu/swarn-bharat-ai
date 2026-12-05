@@ -113,17 +113,38 @@ def source_data(row):
             raise ValidationError(
                 "A reviewed project submission with independent human feedback is required."
             )
+        documents = {str(doc.pk): doc for doc in source.documents.all()}
+        snapshots = {
+            item["id"]: item["generation"] for item in source.document_snapshot
+        }
+        if set(documents) != set(snapshots) or any(
+            str(doc.generation) != snapshots[key]
+            or doc.state != "completed"
+            or not scan_cleared(doc)
+            for key, doc in documents.items()
+        ):
+            raise ValidationError(
+                "Reviewed project attachments changed or are unavailable."
+            )
         return {
             "source_id": str(source.pk),
             "project_id": str(source.project_id),
             "revision": source.revision,
             "review_id": str(review.pk),
             "review_score": review.score,
+            "artifact_hash": fingerprint(
+                {
+                    "text": source.text,
+                    "links": source.links,
+                    "documents": source.document_snapshot,
+                }
+            ),
             "assurance": "human_reviewed_project_artifact",
         }
     source = row.document
     if (
-        source.owner_id != owner.pk
+        source is None
+        or source.owner_id != owner.pk
         or source.state != "completed"
         or not scan_cleared(source)
     ):

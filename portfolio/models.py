@@ -108,7 +108,7 @@ class PassportEvidence(TimestampedModel):
         "coursework.Submission", null=True, blank=True, on_delete=models.PROTECT
     )
     document = models.ForeignKey(
-        "documents.Document", null=True, blank=True, on_delete=models.PROTECT
+        "documents.Document", null=True, blank=True, on_delete=models.SET_NULL
     )
     title = models.CharField(max_length=200)
     source_snapshot = models.JSONField()
@@ -171,7 +171,6 @@ class PassportEvidence(TimestampedModel):
                         skill_evidence__isnull=True,
                         enrollment__isnull=True,
                         submission__isnull=True,
-                        document__isnull=False,
                     )
                 ),
                 name="passport_evidence_one_source",

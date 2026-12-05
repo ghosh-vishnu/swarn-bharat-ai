@@ -206,6 +206,39 @@ class MembershipViewSet(viewsets.ReadOnlyModelViewSet):
         if old:
             if old.role == values["role"] and old.status in ["invited", "active"]:
                 return Response(self.get_serializer(old).data)
+            if old.status == "revoked":
+                previous_role = old.role
+                old.role, old.status, old.invited_by = (
+                    values["role"],
+                    "invited",
+                    request.user,
+                )
+                old.accepted_at, old.share_learning_data, old.share_readiness_data = (
+                    None,
+                    False,
+                    False,
+                )
+                old.save(
+                    update_fields=[
+                        "role",
+                        "status",
+                        "invited_by",
+                        "accepted_at",
+                        "share_learning_data",
+                        "share_readiness_data",
+                        "updated_at",
+                    ]
+                )
+                old.cohort_enrollments.update(
+                    is_active=False, updated_at=timezone.now()
+                )
+                audit(
+                    request.user,
+                    "institution_membership.reinvite",
+                    old,
+                    {"previous_role": previous_role},
+                )
+                return Response(self.get_serializer(old).data, status=201)
             raise Conflict(
                 "Membership already exists; revoke it before issuing a new invitation."
             )

@@ -10,11 +10,18 @@ from student_tools.models import AcademicEvent, StudyTask
 from .models import Notification
 
 
-def visible_notifications(user):
+def visible_notifications(user, respect_preferences=True):
     # Rescheduling, completing or deleting a source must remove obsolete reminders
     # from both the feed and its unread count, even before the next worker tick.
-    return Notification.objects.filter(owner=user).filter(
+    from .models import NotificationPreference
+    from universities.access import active_memberships
+    result = Notification.objects.filter(owner=user).filter(
+        Q(expires_at__isnull=True)|Q(expires_at__gt=timezone.now())
+    ).filter(
         Q(kind=Notification.Kind.SYSTEM)
+        | Q(kind="subscription")
+        | (Q(kind="announcement", announcement__state="published") & (
+            Q(announcement__institution__isnull=True) | Q(announcement__institution_id__in=active_memberships(user).values("institution_id"))))
         | Q(kind=Notification.Kind.LEARNING, expires_at__gt=timezone.now())
         | Q(
             kind=Notification.Kind.CALENDAR,
@@ -31,6 +38,12 @@ def visible_notifications(user):
             task__updated_at=F("source_updated_at"),
         )
     )
+    preferences = NotificationPreference.objects.filter(owner=user).first()
+    if preferences and respect_preferences:
+        for kind, field in [("calendar", "in_app_calendar"), ("study", "in_app_study"), ("learning", "in_app_learning"), ("subscription", "in_app_subscription"), ("announcement", "in_app_announcements")]:
+            if not getattr(preferences, field):
+                result = result.exclude(kind=kind)
+    return result
 
 
 def generate_reminders(now=None):

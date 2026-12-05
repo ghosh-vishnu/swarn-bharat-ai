@@ -1,5 +1,6 @@
 .venv/
 private_documents/
+private_backups/
 celerybeat-schedule*
 __pycache__/
 *.py[cod]

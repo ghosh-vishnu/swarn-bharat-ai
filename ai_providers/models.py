@@ -91,3 +91,50 @@ class TaskRoute(TimestampedModel):
                 fields=["task", "model"], name="unique_task_route_model"
             ),
         ]
+
+
+class EvaluationSuite(TimestampedModel):
+    author = models.ForeignKey("accounts.User", on_delete=models.PROTECT)
+    name = models.CharField(max_length=150)
+    version = models.PositiveIntegerField()
+    prompt_version = models.ForeignKey("prompts.PromptVersion", on_delete=models.PROTECT)
+    cases = models.JSONField()
+    minimum_pass_percent = models.PositiveSmallIntegerField(default=80)
+
+    class Meta:
+        ordering = ["-created_at", "id"]
+        constraints = [models.UniqueConstraint(fields=["name", "version"], name="unique_evaluation_suite_version")]
+
+
+class EvaluationRun(TimestampedModel):
+    actor = models.ForeignKey("accounts.User", on_delete=models.PROTECT)
+    suite = models.ForeignKey(EvaluationSuite, on_delete=models.PROTECT)
+    request_id = models.UUIDField()
+    payload_hash = models.CharField(max_length=64)
+    selected_models = models.ManyToManyField(ModelConfig)
+    snapshot = models.JSONField()
+    state = models.CharField(max_length=12, choices=[(s, s) for s in ["queued", "running", "completed", "failed"]], default="queued")
+    deadline = models.DateTimeField(null=True)
+    reviewed_by = models.ForeignKey("accounts.User", null=True, on_delete=models.PROTECT, related_name="reviewed_ai_evaluations")
+    review_decision = models.CharField(max_length=12, choices=[("approved", "Approved"), ("rejected", "Rejected")], blank=True)
+    review_reason = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "id"]
+        constraints = [models.UniqueConstraint(fields=["actor", "request_id"], name="unique_ai_evaluation_request")]
+
+
+class EvaluationResult(TimestampedModel):
+    run = models.ForeignKey(EvaluationRun, on_delete=models.PROTECT, related_name="results")
+    model = models.ForeignKey(ModelConfig, on_delete=models.PROTECT)
+    case_index = models.PositiveSmallIntegerField()
+    passed = models.BooleanField()
+    checks = models.JSONField()
+    output = models.TextField(blank=True)
+    error_code = models.CharField(max_length=40, blank=True)
+    latency_ms = models.PositiveIntegerField(default=0)
+    request_id = models.UUIDField()
+
+    class Meta:
+        ordering = ["model_id", "case_index"]
+        constraints = [models.UniqueConstraint(fields=["run", "model", "case_index"], name="unique_evaluation_case_result")]

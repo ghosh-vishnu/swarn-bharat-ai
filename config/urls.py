@@ -3,6 +3,10 @@ from django.urls import include, path
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 
 urlpatterns = [
+    path('api/v1/', include('operations.urls')),
+    path('api/v1/', include('subscriptions.billing_urls')),
+    path('api/v1/', include('challenges.urls')),
+    path('api/v1/', include('universities.intelligence_urls')),
     path('api/v1/', include('universities.urls')),
     path('api/v1/', include('portfolio.urls')),
     path('api/v1/', include('skills.urls')),

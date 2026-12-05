@@ -8,6 +8,9 @@ class AdminAuditMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
+        if request.path.startswith("/api/v1/admin/payment-orders/"):
+            # Recovery performs a provider read followed by its own atomic audit/write.
+            return self.get_response(request)
         if request.method not in {
             "POST",
             "PUT",

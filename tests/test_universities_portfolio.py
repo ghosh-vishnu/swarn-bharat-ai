@@ -430,6 +430,11 @@ def test_faculty_scope_consent_withdrawal_and_feedback(campus):
         + campus["cohort"]["id"]
     )
     result = data(faculty.get(path))
+    assert result["readiness"] is not None
+    InstitutionMembership.objects.filter(pk=campus["student_membership"]["id"]).update(
+        share_readiness_data=False
+    )
+    assert data(faculty.get(path))["readiness"] is None
     assert [row["subject_id"] for row in result["subjects"]] == [
         str(campus["subject"].pk)
     ]
@@ -760,3 +765,303 @@ def test_institution_disable_removes_faculty_access_and_credential_publication(c
     )
     assert api(campus["reviewer"]).get("/api/v1/faculty/dashboard").status_code == 403
     assert api().get(shared["share_url"]).status_code == 404
+
+
+def test_reinvitation_does_not_restore_assignments_or_consent(campus):
+    target = campus["student"]
+    membership_id = campus["student_membership"]["id"]
+    data(post(api(target), "institution-memberships/" + membership_id + "/revoke"))
+    invitation = data(
+        post(
+            api(campus["author"]),
+            "institution-memberships",
+            {
+                "institution_id": campus["institution"]["id"],
+                "user_id": str(target.pk),
+                "role": "mentor",
+            },
+        ),
+        201,
+    )
+    assert invitation["id"] == membership_id
+    assert invitation["status"] == "invited"
+    assert invitation["accepted_at"] is None
+    assert not invitation["share_learning_data"]
+    assert not CohortMembership.objects.filter(
+        membership_id=membership_id, is_active=True
+    ).exists()
+    data(
+        post(
+            api(target),
+            "institution-memberships/" + membership_id + "/accept",
+            {
+                "share_learning_data": False,
+                "share_readiness_data": False,
+            },
+        )
+    )
+    assert data(api(target).get("/api/v1/faculty/cohorts"))["count"] == 0
+
+
+def test_deleted_certificate_is_a_private_tombstone_not_a_blocked_deletion(campus):
+    from documents.models import Document
+    from portfolio.models import PassportEvidence
+    from portfolio.passports import source_valid
+
+    doc = Document.objects.create(
+        owner=campus["student"],
+        name="certificate.pdf",
+        storage_key="private/certificate.pdf",
+        file_type="pdf",
+        size=10,
+        sha256="b" * 64,
+        state="completed",
+        scan_status="clean",
+    )
+    book, claim = evidence(campus, kind="certificate", source=doc)
+    verify(campus, claim)
+    shared = data(
+        post(
+            api(campus["student"]),
+            "skill-passports/" + book["id"] + "/share-links",
+            {
+                "request_id": str(uuid.uuid4()),
+                "evidence_ids": [claim["id"]],
+            },
+        ),
+        201,
+    )
+    doc.delete()
+    row = PassportEvidence.objects.get(pk=claim["id"])
+    assert row.document_id is None and not source_valid(row)
+    assert api().get(shared["share_url"]).status_code == 404
+    assert (
+        api(campus["reviewer"])
+        .get("/api/v1/skill-evidence/" + claim["id"] + "/artifact")
+        .status_code
+        == 400
+    )
+
+
+def test_learning_path_checks_transitive_prerequisites_and_expiry(campus):
+    from skills.models import SkillRelationship
+
+    foundation = IndustrySkill.objects.create(
+        name="Foundations", dimension="technical", is_active=True
+    )
+    middle = IndustrySkill.objects.create(
+        name="Intermediate dependency", dimension="technical", is_active=True
+    )
+    SkillRelationship.objects.create(
+        skill=campus["skill"], related_skill=middle, kind="prerequisite"
+    )
+    SkillRelationship.objects.create(
+        skill=middle, related_skill=foundation, kind="prerequisite"
+    )
+    earn(campus)
+    earn(campus, skill=middle)
+    student = api(campus["student"])
+    gap = data(
+        post(
+            student,
+            "skill-gap-reports",
+            {
+                "request_id": str(uuid.uuid4()),
+                "role_id": str(campus["role"].pk),
+                "policy_id": str(campus["policy"].pk),
+            },
+        ),
+        201,
+    )
+    path = data(
+        post(
+            student,
+            "learning-paths",
+            {
+                "request_id": str(uuid.uuid4()),
+                "gap_report_id": gap["id"],
+            },
+        ),
+        201,
+    )
+    assert len(path["steps"]) == 3
+    target = next(
+        item for item in path["steps"] if item["skill_id"] == str(campus["skill"].pk)
+    )
+    body = {
+        "request_id": str(uuid.uuid4()),
+        "revision": path["revision"],
+        "step_id": target["id"],
+        "status": "completed",
+    }
+    endpoint = "learning-paths/" + path["id"] + "/progress"
+    assert post(student, endpoint, body).status_code == 400
+    foundation_evidence = earn(campus, skill=foundation)
+    result = data(post(student, endpoint, body))
+    assert result["summary"]["completed_steps"] >= 1
+    foundation_evidence.earned_at = timezone.now() - timedelta(days=91)
+    foundation_evidence.save()
+    current = data(student.get("/api/v1/learning-paths/" + path["id"]))
+    assert current["summary"]["completed_steps"] == 0
+
+
+def test_project_claim_requires_independent_review_and_fences_attachments(campus):
+    from coursework.models import Feedback, Project, Submission
+    from documents.models import Document
+    from portfolio.models import PassportEvidence
+    from portfolio.passports import source_valid
+
+    project = Project.objects.create(
+        owner=campus["author"], title="Reviewed project", instructions="Build it."
+    )
+    submission = Submission.objects.create(
+        owner=campus["student"],
+        project=project,
+        request_id=uuid.uuid4(),
+        status="reviewed",
+        submitted_at=timezone.now(),
+        text="Private project solution",
+        document_snapshot=[],
+    )
+    doc = Document.objects.create(
+        owner=campus["student"],
+        name="project.pdf",
+        storage_key="private/project.pdf",
+        file_type="pdf",
+        size=10,
+        sha256="c" * 64,
+        state="completed",
+        scan_status="clean",
+    )
+    submission.documents.add(doc)
+    submission.document_snapshot = [
+        {"id": str(doc.pk), "generation": str(doc.generation)}
+    ]
+    submission.save()
+    Feedback.objects.create(
+        submission=submission,
+        actor=campus["reviewer"],
+        request_id=uuid.uuid4(),
+        kind="human",
+        state="completed",
+        submission_revision=1,
+        deadline=timezone.now(),
+        score=80,
+        text="Reviewed.",
+    )
+    _, claim = evidence(campus, kind="project", source=submission)
+    verify(campus, claim)
+    row = PassportEvidence.objects.get(pk=claim["id"])
+    assert source_valid(row)
+    doc.generation = uuid.uuid4()
+    doc.save()
+    assert not source_valid(PassportEvidence.objects.get(pk=row.pk))
+
+
+def test_share_expiry_profile_opt_in_and_cross_owner_revoke(campus):
+    book, claim = evidence(campus)
+    key = str(uuid.uuid4())
+    first = verify(campus, claim, key=key)
+    assert len(verify(campus, claim, key=key)["verifications"]) == len(
+        first["verifications"]
+    )
+    shared = data(
+        post(
+            api(campus["student"]),
+            "skill-passports/" + book["id"] + "/share-links",
+            {
+                "request_id": str(uuid.uuid4()),
+                "evidence_ids": [claim["id"]],
+                "include_profile": True,
+            },
+        ),
+        201,
+    )
+    assert (
+        data(api().get(shared["share_url"]))["profile"]["bio"] == "Private profile text"
+    )
+    assert (
+        api(campus["author"])
+        .delete(
+            "/api/v1/skill-passports/" + book["id"] + "/share-links/" + shared["id"]
+        )
+        .status_code
+        == 404
+    )
+    assert api().get(shared["share_url"] + "tampered").status_code == 404
+    PassportShareLink.objects.filter(pk=shared["id"]).update(
+        expires_at=timezone.now() - timedelta(seconds=1)
+    )
+    assert api().get(shared["share_url"]).status_code == 404
+
+
+def test_course_claim_tracks_current_reviewed_curriculum(campus):
+    from portfolio.models import PassportEvidence
+    from portfolio.passports import source_valid
+    from student_tools.models import (
+        Course,
+        CourseEnrollment,
+        CourseLesson,
+        LessonProgress,
+    )
+
+    course = Course.objects.create(
+        subject=campus["subject"],
+        created_by=campus["author"],
+        title="Reviewed course",
+        slug="reviewed-course",
+        status="published",
+    )
+    lesson = CourseLesson.objects.create(
+        course=course, content_version=campus["version"], title="First lesson"
+    )
+    enrollment = CourseEnrollment.objects.create(owner=campus["student"], course=course)
+    LessonProgress.objects.create(
+        enrollment=enrollment,
+        lesson=lesson,
+        completed=True,
+        completed_at=timezone.now(),
+    )
+    _, claim = evidence(campus, kind="course", source=enrollment)
+    verify(campus, claim)
+    assert source_valid(PassportEvidence.objects.get(pk=claim["id"]))
+    CourseLesson.objects.create(
+        course=course, content_version=campus["version"], title="New required lesson"
+    )
+    assert not source_valid(PassportEvidence.objects.get(pk=claim["id"]))
+
+
+def test_cohort_subject_accuracy_requires_separate_consent_and_five_learners(campus):
+    from assessments.models import PracticeAnswer, Question
+
+    question = Question.objects.create(
+        topic=campus["topic"],
+        author=campus["author"],
+        kind="mcq",
+        difficulty="beginner",
+        text="A reviewed question",
+        correct_answer=0,
+    )
+    learners = [campus["student"]]
+    for index in range(4):
+        learner = user(f"subject-{index}@campus.example")
+        invite(campus, learner)
+        learners.append(learner)
+    for learner in learners:
+        PracticeAnswer.objects.create(
+            owner=learner,
+            question=question,
+            topic=campus["topic"],
+            request_id=uuid.uuid4(),
+            answer=0,
+            correct=True,
+        )
+    endpoint = "/api/v1/cohorts/" + campus["cohort"]["id"] + "/reports"
+    result = data(api(campus["reviewer"]).get(endpoint))["subject_performance"][0]
+    assert result["accuracy_percent"] == 100 and result["measured_students"] == 5
+    InstitutionMembership.objects.filter(pk=campus["student_membership"]["id"]).update(
+        share_learning_data=False
+    )
+    result = data(api(campus["reviewer"]).get(endpoint))["subject_performance"][0]
+    assert result["suppressed"] and result["accuracy_percent"] is None
+    assert result["answers"] is None and result["measured_students"] is None

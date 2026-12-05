@@ -222,6 +222,7 @@ class FacultyProgressSerializer(serializers.Serializer):
     cohort_id = serializers.UUIDField()
     subjects = serializers.ListField(child=serializers.DictField())
     scope = serializers.CharField()
+    readiness = serializers.DictField(allow_null=True)
 
 
 class CohortReportSerializer(serializers.Serializer):
@@ -234,5 +235,6 @@ class CohortReportSerializer(serializers.Serializer):
     mean_readiness_percent = serializers.FloatField(allow_null=True)
     mean_evidence_coverage_percent = serializers.FloatField(allow_null=True)
     skill_gaps = serializers.ListField(child=serializers.DictField())
+    subject_performance = serializers.ListField(child=serializers.DictField())
     policy = serializers.DictField(allow_null=True)
     limitations = serializers.ListField(child=serializers.CharField())

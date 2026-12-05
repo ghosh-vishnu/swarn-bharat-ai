@@ -1,7 +1,8 @@
 from collections import defaultdict
+from datetime import timedelta
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
 from rest_framework import serializers, viewsets
@@ -13,6 +14,7 @@ from rest_framework.views import APIView
 
 from accounts.models import User
 from ai_tutor.services import Conflict
+from assessments.models import PracticeAnswer
 from coursework.services import fingerprint
 from reporting.analytics import progress
 from reporting.services import audit
@@ -138,9 +140,35 @@ class FacultyStudentViewSet(viewsets.GenericViewSet):
             learning=True,
         )
         cohort = get_object_or_404(
-            staff_cohorts(request.user).select_related("program"), pk=cohort_id
+            staff_cohorts(request.user).select_related(
+                "program", "target_role", "readiness_policy"
+            ),
+            pk=cohort_id,
         )
         subjects = cohort.program.subjects.filter(is_active=True)
+        readiness = None
+        if (
+            student.share_readiness_data
+            and cohort.target_role_id
+            and cohort.readiness_policy_id
+            and cohort.readiness_policy.status == "approved"
+        ):
+            from careers.views import visible_roles
+
+            if visible_roles().filter(pk=cohort.target_role_id).exists():
+                readiness, _ = analyze_role(
+                    student.user,
+                    cohort.target_role,
+                    cohort.readiness_policy,
+                    timezone.now(),
+                    build_roadmap=False,
+                )
+        audit(
+            request.user,
+            "faculty.student_progress.read",
+            student,
+            {"cohort_id": str(cohort.pk)},
+        )
         return Response(
             {
                 "student_id": str(student.user_id),
@@ -154,6 +182,7 @@ class FacultyStudentViewSet(viewsets.GenericViewSet):
                     for subject in subjects
                 ],
                 "scope": "Student consent; only subjects configured in the assigned cohort program.",
+                "readiness": readiness,
             }
         )
 
@@ -215,6 +244,42 @@ class FacultyFeedbackViewSet(viewsets.ReadOnlyModelViewSet):
         return Response(self.get_serializer(row).data, status=201)
 
 
+def subject_performance(cohort, now, minimum=5):
+    """Aggregate practice evidence only within the consented academic scope."""
+    learners = student_enrollments(cohort, learning=True).values("membership__user_id")
+    rows = (
+        PracticeAnswer.objects.filter(
+            owner_id__in=learners,
+            topic__subject__in=cohort.program.subjects.filter(is_active=True),
+            topic__is_active=True,
+            correct__isnull=False,
+            created_at__gte=now - timedelta(days=90),
+        )
+        .values("topic__subject_id", "topic__subject__name")
+        .annotate(
+            learners=Count("owner_id", distinct=True),
+            answers=Count("id"),
+            correct_answers=Count("id", filter=Q(correct=True)),
+        )
+        .order_by("topic__subject__name", "topic__subject_id")
+    )
+    return [
+        {
+            "subject_id": str(row["topic__subject_id"]),
+            "subject_name": row["topic__subject__name"],
+            "suppressed": row["learners"] < minimum,
+            "measured_students": row["learners"]
+            if row["learners"] >= minimum
+            else None,
+            "answers": row["answers"] if row["learners"] >= minimum else None,
+            "accuracy_percent": round(row["correct_answers"] * 100 / row["answers"], 2)
+            if row["learners"] >= minimum
+            else None,
+        }
+        for row in rows
+    ]
+
+
 def cohort_report(user, cohort_id, institution_id=None):
     require_staff(user)
     qs = staff_cohorts(user).select_related("readiness_policy", "target_role")
@@ -238,11 +303,13 @@ def cohort_report(user, cohort_id, institution_id=None):
         "mean_readiness_percent": None,
         "mean_evidence_coverage_percent": None,
         "skill_gaps": [],
+        "subject_performance": subject_performance(cohort, now, minimum),
         "policy": None,
         "limitations": [
             "Only active enrolled students with explicit readiness consent are included.",
             "Aggregates for fewer than five consenting students are suppressed.",
             "Readiness is an educational estimate from unproctored evidence, not employment probability.",
+            "Subject accuracy uses graded practice answers from the last 90 days, with separate learning consent and at least five measured students per subject.",
         ],
     }
     if (

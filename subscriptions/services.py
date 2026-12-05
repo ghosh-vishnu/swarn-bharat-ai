@@ -24,6 +24,8 @@ def validate_entitlements(value):
 
 
 def current(user, subject=None):
+    from .payments import advance_paid_periods
+    advance_paid_periods(user)
     now = timezone.now()
     subscriptions = Subscription.objects.filter(
         user=user,
@@ -43,6 +45,8 @@ def consume(user, feature, request_id, units=1, subject=None):
     subject_id = getattr(subject, "pk", subject)
     if not user.is_active or user.status != "active":
         raise PermissionDenied("Account is not active.")
+    from .payments import advance_paid_periods
+    advance_paid_periods(user)
     previous = CreditTransaction.objects.filter(
         user=user, feature=feature, request_id=request_id, kind="consume"
     ).first()
@@ -74,7 +78,8 @@ def consume(user, feature, request_id, units=1, subject=None):
         sub = active.first()
     else:
         sub = current(user, subject_id)
-    if sub is None and settings.SUBSCRIPTIONS_ENFORCED:
+    from .wallet import debit_wallet, trial_access
+    if sub is None and settings.SUBSCRIPTIONS_ENFORCED and not trial_access(user, feature):
         raise PermissionDenied("An active subscription is required.")
     if sub:
         if feature not in sub.entitlements:
@@ -88,7 +93,7 @@ def consume(user, feature, request_id, units=1, subject=None):
         )
         if limit is not None and used + units > limit:
             raise PermissionDenied("Subscription quota exhausted.")
-    return CreditTransaction.objects.create(
+    debit = CreditTransaction.objects.create(
         user=user,
         subscription=sub,
         subject_id=sub.subject_id if sub else subject_id,
@@ -97,6 +102,9 @@ def consume(user, feature, request_id, units=1, subject=None):
         units=units,
         kind="consume",
     )
+    if settings.CREDIT_WALLET_ENFORCED:
+        debit_wallet(user, debit)
+    return debit
 
 
 @transaction.atomic
@@ -106,7 +114,7 @@ def refund(user, feature, request_id):
         user=user, feature=feature, request_id=request_id, kind="consume"
     ).first()
     if debit:
-        return CreditTransaction.objects.get_or_create(
+        row, created = CreditTransaction.objects.get_or_create(
             user=user,
             feature=feature,
             request_id=request_id,
@@ -116,7 +124,11 @@ def refund(user, feature, request_id):
                 "subject_id": debit.subject_id,
                 "units": -debit.units,
             },
-        )[0]
+        )
+        if created:
+            from .wallet import refund_wallet
+            refund_wallet(user, debit)
+        return row
 
 
 @transaction.atomic

@@ -34,6 +34,9 @@ class DeliveryUnavailable(APIException):
 
 @transaction.atomic
 def register_student(validated_data, profile_data=None):
+    from operations.policy import platform_policy
+    if not platform_policy().registration_enabled:
+        raise ValidationError("New registrations are temporarily disabled.")
     try:
         with transaction.atomic():
             user = User.objects.create_user(**validated_data)
@@ -248,5 +251,13 @@ def _consume_account_token(raw, purpose, password=None):
             raise ValidationError({'token': 'Destination has changed.'})
         setattr(user, f'{field}_verified', True)
         user.save(update_fields=[f'{field}_verified', 'updated_at'])
+        if field == 'email':
+            from rest_framework.exceptions import PermissionDenied
+            from subscriptions.wallet import claim_trial
+            try:
+                claim_trial(user)
+            except PermissionDenied:
+                # Non-eligible roles or a disabled trial policy do not block verification.
+                pass
     token.consumed_at = timezone.now()
     token.save(update_fields=['consumed_at', 'updated_at'])
