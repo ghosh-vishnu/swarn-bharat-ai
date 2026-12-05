@@ -140,6 +140,19 @@ class Qualification(TimestampedModel):
         ]
 
 
+class PendingRegistration(TimestampedModel):
+    email = models.EmailField(unique=True)
+    full_name = models.CharField(max_length=150)
+    mobile = models.CharField(max_length=16, null=True, blank=True)
+    password_hash = models.CharField(max_length=128)
+    profile = models.JSONField(default=dict)
+    otp_digest = models.CharField(max_length=64)
+    expires_at = models.DateTimeField(db_index=True)
+    failed_attempts = models.PositiveSmallIntegerField(default=0)
+    consumed_at = models.DateTimeField(null=True, blank=True)
+    sent_at = models.DateTimeField()
+
+
 class AccountToken(TimestampedModel):
     class Purpose(models.TextChoices):
         EMAIL = 'email', 'Email verification'

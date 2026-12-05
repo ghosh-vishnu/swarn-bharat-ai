@@ -103,7 +103,7 @@ AUTH_PASSWORD_VALIDATORS = [
     },
     {
         "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
-        "OPTIONS": {"min_length": env.int("PASSWORD_MIN_LENGTH", default=10)},
+        "OPTIONS": {"min_length": env.int("PASSWORD_MIN_LENGTH", default=3)},
     },
     {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
     {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
@@ -390,6 +390,7 @@ PG_DUMP_BINARY = env("PG_DUMP_BINARY", default="pg_dump")
 PG_RESTORE_BINARY = env("PG_RESTORE_BINARY", default="pg_restore")
 
 CELERY_BEAT_SCHEDULE.update({
+    "cleanup-pending-registrations": {"task": "accounts.tasks.cleanup_pending_registrations", "schedule": 3600.0},
     "dispatch-communications": {"task": "reporting.tasks.dispatch_communications", "schedule": 60.0},
     "dispatch-evaluations": {"task": "ai_providers.tasks.dispatch_evaluations", "schedule": 30.0},
     "monitor-operations": {"task": "operations.tasks.monitor_operations", "schedule": 60.0},

@@ -31,6 +31,17 @@ class ProfileSerializer(serializers.ModelSerializer):
         return obj.onboarding_completed_at is not None
 
 
+class RegistrationStartedSerializer(serializers.Serializer):
+    registration_id = serializers.UUIDField()
+    detail = serializers.CharField()
+    expires_in = serializers.IntegerField()
+
+
+class RegistrationConfirmSerializer(serializers.Serializer):
+    registration_id = serializers.UUIDField()
+    otp = serializers.RegexField(r'^\d{6}$', trim_whitespace=False)
+
+
 class RegistrationSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, trim_whitespace=False, max_length=128)
     profile = ProfileSerializer(write_only=True, required=False)

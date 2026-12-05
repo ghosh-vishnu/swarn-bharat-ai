@@ -47,11 +47,22 @@ def delivered_reset_otp():
     return re.search(r'Your password reset OTP is: (\d{6})', mail.outbox[-1].body).group(1)
 
 
+def finish_registration(client, response):
+    assert response.status_code == 202, response.data
+    otp = re.search(r'registration OTP is: (\d{6})', mail.outbox[-1].body).group(1)
+    verified = client.post('/api/v1/auth/register/verify', {
+        'registration_id': response.data['registration_id'], 'otp': otp,
+    })
+    assert verified.status_code == 201, verified.data
+    return verified
+
+
 def test_register_and_duplicate_email(client):
     payload = {'email': 'Student@Example.com', 'full_name': 'Student', 'password': PASSWORD,
                'is_superuser': True, 'is_staff': True}
     response = client.post('/api/v1/auth/register', payload)
-    assert response.status_code == 201
+    assert not User.objects.exists()
+    response = finish_registration(client, response)
     user = User.objects.get()
     assert user.check_password(PASSWORD)
     assert not user.is_superuser and not user.is_staff
@@ -77,7 +88,7 @@ def test_registration_and_self_service_profile_include_academic_fields(client):
             'career_interests': 'Machine learning; data engineering.',
         },
     }, format='json')
-    assert response.status_code == 201, response.data
+    finish_registration(client, response)
 
     login(client, email='profile@example.com')
     profile = client.get('/api/v1/me').data['profile']
@@ -463,7 +474,7 @@ def test_empty_mobile_is_nullable_for_multiple_students(client):
         response = client.post('/api/v1/auth/register', {
             'email': email, 'full_name': 'Student', 'password': PASSWORD, 'mobile': '',
         })
-        assert response.status_code == 201
+        finish_registration(client, response)
     assert User.objects.filter(mobile__isnull=True).count() == 2
 
 
@@ -557,3 +568,46 @@ def test_staff_admin_cannot_elevate_privileges(student):
     assert not model_admin.has_add_permission(request)
     assert not model_admin.has_delete_permission(request, student)
     assert not model_admin.get_queryset(request).filter(pk=admin.pk).exists()
+
+
+def test_registration_otp_attempt_limit_expiry_resend_and_replay(client, settings, monkeypatch):
+    from accounts.models import PendingRegistration
+    payload = {'email': 'otp@example.com', 'full_name': 'OTP Student', 'password': PASSWORD}
+    started = client.post('/api/v1/auth/register', payload)
+    assert started.status_code == 202
+    pending = PendingRegistration.objects.get()
+    assert pending.password_hash != PASSWORD and PASSWORD not in mail.outbox[-1].body
+    assert client.post('/api/v1/auth/login', {'email': payload['email'], 'password': PASSWORD}).status_code == 401
+    assert client.post('/api/v1/auth/register', payload).status_code == 429
+    otp = re.search(r'registration OTP is: (\d{6})', mail.outbox[-1].body).group(1)
+    wrong = '000000' if otp != '000000' else '000001'
+    body = {'registration_id': str(pending.pk), 'otp': wrong}
+    for _ in range(5):
+        assert client.post('/api/v1/auth/register/verify', body).status_code == 400
+    pending.refresh_from_db()
+    assert pending.failed_attempts == 5
+    body['otp'] = otp
+    assert client.post('/api/v1/auth/register/verify', body).status_code == 400
+    PendingRegistration.objects.filter(pk=pending.pk).update(sent_at=timezone.now()-timedelta(minutes=2))
+    started = client.post('/api/v1/auth/register', payload)
+    PendingRegistration.objects.filter(pk=pending.pk).update(expires_at=timezone.now()-timedelta(seconds=1))
+    assert client.post('/api/v1/auth/register/verify', body).status_code == 400
+    PendingRegistration.objects.filter(pk=pending.pk).update(sent_at=timezone.now()-timedelta(minutes=2))
+    started = client.post('/api/v1/auth/register', payload)
+    verified = finish_registration(client, started)
+    assert verified.data['email_verified'] is True
+    pending.refresh_from_db()
+    assert pending.password_hash == '' and pending.profile == {}
+    body['otp'] = re.search(r'registration OTP is: (\d{6})', mail.outbox[-1].body).group(1)
+    assert client.post('/api/v1/auth/register/verify', body).status_code == 400
+    assert User.objects.get(email=payload['email']).check_password(PASSWORD)
+
+
+def test_registration_delivery_failure_creates_no_user_or_pending(client, monkeypatch):
+    from accounts.models import PendingRegistration
+    monkeypatch.setattr('accounts.registration.send_mail', lambda *args, **kwargs: 0)
+    response = client.post('/api/v1/auth/register', {
+        'email': 'failure@example.com', 'full_name': 'Failure Student', 'password': PASSWORD,
+    })
+    assert response.status_code == 503
+    assert not User.objects.exists() and not PendingRegistration.objects.exists()

@@ -27,6 +27,25 @@ class PublicAuthMixin:
 class RegisterView(PublicAuthMixin, generics.CreateAPIView):
     serializer_class = s.RegistrationSerializer
 
+    @extend_schema(request=s.RegistrationSerializer, responses={202: s.RegistrationStartedSerializer})
+    def post(self, request):
+        from .registration import start_registration
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        pending = start_registration(serializer.validated_data)
+        return Response({'registration_id': str(pending.pk), 'expires_in': 600,
+                         'detail': 'Registration OTP sent. Verify your email to create your account.'}, status=202)
+
+
+class RegistrationConfirmView(PublicAuthMixin, APIView):
+    @extend_schema(request=s.RegistrationConfirmSerializer, responses={201: s.UserSerializer})
+    def post(self, request):
+        from .registration import confirm_registration
+        serializer = s.RegistrationConfirmSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = confirm_registration(**serializer.validated_data)
+        return Response(s.UserSerializer(user).data, status=201)
+
 
 class LoginView(PublicAuthMixin, TokenObtainPairView):
     serializer_class = s.LoginSerializer
